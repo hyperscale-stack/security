@@ -742,12 +742,13 @@ legacy packages (`authentication/`, `authorization/`, the in-tree
   `ErrTransactionIntegrity`. `Config` and `*Client` now print and log
   without the client secret and the keys, whatever the `fmt` verb. The example
   reads `OIDC_TRANSACTION_KEYS`. See [MIGRATION.md](MIGRATION.md).
-- **Go 1.27.3 minimum** (breaking): every module, the tool modules and
-  `go.work` declare `go 1.27.3`, so no consumer can build the library with a
+- **Go 1.27.4 minimum** (breaking): every module, the tool modules and
+  `go.work` declare `go 1.27.4`, so no consumer can build the library with a
   toolchain that carries the standard-library advisories of go1.26.5, the
   version CI tested with until now (HTTP/2 crashes, request smuggling,
-  `crypto/tls`, `encoding/asn1`), or GO-2026-6809 of go1.27.2
-  (`crypto/x509`); govulncheck finds none on go1.27.3. CI runs the version
+  `crypto/tls`, `encoding/asn1`), GO-2026-6809 of go1.27.2
+  (`crypto/x509`) or GO-2026-6859 of go1.27.3 (`net/http`); govulncheck
+  finds none on go1.27.4. CI runs the version
   `go.work` names. See [MIGRATION.md](MIGRATION.md).
 - **Store suites on real servers in CI**: a second job of the Go
   workflow, `Store suites (real backends)`, runs the real-backend tests of
@@ -1597,6 +1598,10 @@ legacy packages (`authentication/`, `authorization/`, the in-tree
   the distrust of compromised intermediate certificates in `crypto/x509`
   (GO-2026-6809, CVE-2026-111943), reachable from every TLS client path
   (`outbound`, the remote JWK Set of `jwtsec`).
+- Every module, the tool modules and CI move to Go 1.27.4: go1.27.3 carries
+  an HTTP/1 server crash, the `MaxBytesReader` header race in `net/http`
+  (GO-2026-6859), reachable from the OAuth2 endpoints, the OpenID Connect
+  client callback and the SAML ACS.
 - The OpenID Connect interoperability tests (`internal/interop/oidcrp`,
   never released) require `github.com/go-chi/chi/v5` v5.5.0 instead of
   v5.3.2, which the provider they run pulls in: GHSA-j6qf-3m9c-vwj3 and

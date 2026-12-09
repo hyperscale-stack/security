@@ -1,6 +1,6 @@
 module github.com/hyperscale-stack/security/saml/sp/store/sql
 
-go 1.27.3
+go 1.27.4
 
 replace github.com/hyperscale-stack/security/saml/sp => ../../
 

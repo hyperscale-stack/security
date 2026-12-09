@@ -184,7 +184,7 @@ for the OIDC client and SAML SP stores, which also replace
 one per in-repo module of its graph, so local dev works without published
 versions; consumers ignore them, so a release commit sets the in-repo
 requirements to real versions (`docs/releasing.md`). New modules declare
-`go 1.27.2`: every `go.mod` and `go.work` carry the same `go` line, and a
+`go 1.27.4`: every `go.mod` and `go.work` carry the same `go` line, and a
 new module must be added to `go.work` (`make check-modules` enforces both).
 
 ## Core architecture
@@ -490,7 +490,7 @@ by response content).
   linters including `gosec`, `wrapcheck`, `errorlint`, `wsl_v5`,
   `forcetypeassert`. `gocyclo` max complexity 18. Tests are excluded from
   lint (`run.tests: false`). All wrapped errors must keep `%w`.
-- Go 1.27.2 in every `go.mod` and in `go.work` (CI installs the version
+- Go 1.27.4 in every `go.mod` and in `go.work` (CI installs the version
   `go.work` names). Indentation: tabs in `.go` and `Makefile`, 4 spaces elsewhere,
   2 spaces in YAML (see `.editorconfig`). All source files carry the MIT
   copyright header.

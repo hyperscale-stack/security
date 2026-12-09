@@ -1,6 +1,6 @@
 module github.com/hyperscale-stack/security/tools/mockery
 
-go 1.27.3
+go 1.27.4
 
 tool github.com/vektra/mockery/v3
 

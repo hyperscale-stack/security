@@ -1809,13 +1809,16 @@ span catalog.
 
 ## Toolchain and supply chain
 
-- **Go toolchain.** Every module requires Go 1.27.3 (its `go` line). The
+- **Go toolchain.** Every module requires Go 1.27.4 (its `go` line). The
   library cannot be built with a toolchain carrying the standard-library
-  advisories fixed up to go1.27.3: HTTP/2 server crashes and request
+  advisories fixed up to go1.27.4: HTTP/2 server crashes and request
   smuggling in `net/http`, `crypto/tls`, `encoding/asn1`, `net/url`,
-  `encoding/xml`, and the distrust of compromised intermediate certificates
+  `encoding/xml`, the distrust of compromised intermediate certificates
   in `crypto/x509` (GO-2026-6809), which every TLS client path of the
-  library reaches. Build and ship with the latest Go patch release, and run
+  library reaches, and the HTTP/1 server crash of the `MaxBytesReader`
+  header race in `net/http` (GO-2026-6859), which the OAuth2 endpoints,
+  the OpenID Connect client callback and the SAML ACS reach (they bound
+  request bodies with `http.MaxBytesReader`). Build and ship with the latest Go patch release, and run
   `govulncheck` on your application: which advisories matter depends on the
   code you call.
 - **Vulnerability scanning.** The `govulncheck` workflow scans every module
@@ -1861,7 +1864,7 @@ span catalog.
 
 ## Operator checklist
 
-- [ ] Build with Go 1.27.3 or later, the latest patch release, and run
+- [ ] Build with Go 1.27.4 or later, the latest patch release, and run
       `govulncheck` on your application.
 - [ ] Pick a password hasher and review its cost against current hardware;
       raise its limits (`WithArgon2idLimits`, `WithBCryptMaxCost`) before

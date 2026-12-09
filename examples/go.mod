@@ -1,6 +1,6 @@
 module github.com/hyperscale-stack/security/examples
 
-go 1.27.3
+go 1.27.4
 
 // Examples may depend on every other module of the workspace.
 replace github.com/hyperscale-stack/security => ../
