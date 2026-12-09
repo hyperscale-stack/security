@@ -84,6 +84,34 @@ func TestNewValidatesItsConfiguration(t *testing.T) {
 		{"supported delimiter variants of each other", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"tenant_id", "tenant-id"} }},
 		{"supported tagged case variants", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"name#fr", "name#FR"} }},
 		{"supported tagged names of variant bases", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"x#fr", "X#de"} }},
+		{"supported empty-tag variant of name", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"name#"} }},
+		{"supported sub before a malformed tag", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"sub#x"} }},
+		{"supported variant of email before a malformed tag", nil, func(c *oidcprovider.Config) {
+			c.ClaimsSupported = []string{"Email#x"}
+		}},
+		{"supported sub without a claim name before #", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"#sub"} }},
+		{"supported tagged alias of email_verified", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"email#verified"} }},
+		{"supported tagged alias of email_verified#fr", nil, func(c *oidcprovider.Config) {
+			c.ClaimsSupported = []string{"email#verified-fr"}
+		}},
+		{"supported tagged alias of sub", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"s#ub-fr"} }},
+		{"supported tagged alias of an entry", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"foo_bar", "foo#bar"} }},
+		{"supported entry aliased by a tagged one", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"foo#bar", "foo_bar"} }},
+		{"supported tagged alias of a tagged entry", nil, func(c *oidcprovider.Config) {
+			c.ClaimsSupported = []string{"foo_bar#fr", "foo#bar-fr"}
+		}},
+		{"supported tagged alias before the entry it reads as", nil, func(c *oidcprovider.Config) {
+			c.ClaimsSupported = []string{"foo#bar-fr", "foo_bar"}
+		}},
+		{"supported variant before # ahead of the entry it reads as", nil, func(c *oidcprovider.Config) {
+			c.ClaimsSupported = []string{"Tenant#x", "tenant"}
+		}},
+		{"supported tagged alias continuing at the tag's first letter", nil, func(c *oidcprovider.Config) {
+			c.ClaimsSupported = []string{"foo_x", "foo#x-fr"}
+		}},
+		{"supported tagged alias of sub at the tag's first letter", nil, func(c *oidcprovider.Config) {
+			c.ClaimsSupported = []string{"su#bfr"}
+		}},
 		{"supported separator variants of each other", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"tenant_id", "tenant.id"} }},
 		{"supported separator variant of email_verified", nil, func(c *oidcprovider.Config) { c.ClaimsSupported = []string{"email verified"} }},
 		{"supported Unicode separator variant of email_verified", nil, func(c *oidcprovider.Config) {
@@ -204,6 +232,50 @@ func TestPaths(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// TestLoopbackIssuerSettingIsShared: Config.AllowInsecureLoopbackIssuer and
+// the server's are one setting — set on either side, an http loopback issuer
+// passes the core's /authorize and the provider's discovery alike; set on
+// neither, both refuse it, and the provider's ErrInvalidIssuer is the
+// core's too.
+func TestLoopbackIssuerSettingIsShared(t *testing.T) {
+	t.Parallel()
+
+	const issuer = "http://127.0.0.1:8080"
+
+	cases := map[string]envOption{
+		"provider setting": withConfig(func(c *oidcprovider.Config) { c.AllowInsecureLoopbackIssuer = true }),
+		"server setting": func(s *oauth2.ServerConfig, _ *grant.Config, _ *oidcprovider.Config) {
+			s.AllowInsecureLoopbackIssuer = true
+		},
+	}
+
+	for name, opt := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			e := newEnv(t, opt, withResolver(fixedIssuer{issuer: issuer}))
+			assert.True(t, e.op.Server().Config().AllowInsecureLoopbackIssuer)
+
+			params := redirect(t, e.authorize(authorizeQuery()))
+			assert.NotEmpty(t, params.Get("code"))
+			assert.Equal(t, issuer, params.Get("iss"))
+			assert.Equal(t, issuer, discovery(t, e, get("/.well-known/openid-configuration"))["issuer"])
+		})
+	}
+
+	t.Run("neither", func(t *testing.T) {
+		t.Parallel()
+
+		e := newEnv(t, withResolver(fixedIssuer{issuer: issuer}))
+		assert.Equal(t, http.StatusInternalServerError, e.authorize(authorizeQuery()).Code)
+		assert.Equal(t, http.StatusInternalServerError, serve(e.op.DiscoveryHandler(), get("/.well-known/openid-configuration")).Code)
+
+		_, err := e.op.Paths(issuer)
+		require.ErrorIs(t, err, oidcprovider.ErrInvalidIssuer)
+		require.ErrorIs(t, err, oauth2.ErrInvalidIssuer)
+	})
 }
 
 // TestIssuerValidation pins OIDC Core §2 and Discovery §3: an issuer is an

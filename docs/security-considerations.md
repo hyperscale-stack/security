@@ -100,13 +100,17 @@ CPU-bound: more parallel verifications than cores add latency and memory,
 not throughput. Bound the request time (`http.TimeoutHandler`): `net/http`
 request contexts carry no deadline.
 
-The library ships no rate limiter: limit failed attempts per account and per
-client at the edge or in an `Authenticator` wrapper (NIST SP 800-63B-4
-§3.1.1.2, §3.2.2 — verifiers SHALL rate-limit failed attempts), and prefer
-exchanging Basic credentials once for a session or a token over sending them
-on every request. Form logins and the OAuth2 `password` grant's
-`ResourceOwnerVerifier` can reuse `basic.Authenticator` to get the same
-protections.
+Limit failed attempts per account and per client (NIST SP 800-63B-4
+§3.1.1.2, §3.2.2 — verifiers SHALL rate-limit failed attempts): the library
+ships `security.AttemptLimiter` and its in-memory implementation
+`throttle.MemoryLimiter` (see [Attempt limiting](#attempt-limiting)): give
+the `Authenticator` one with `basic.WithAttemptLimiter`. It keys the
+attempts on the user-id lower-cased — `basic.WithAttemptSubject` when your
+store merges other variants (accents, Unicode forms) — and on the client
+address. Prefer exchanging Basic credentials once for a session or a token
+over sending them on every request. Form logins and the OAuth2 `password`
+grant's `ResourceOwnerVerifier` can reuse `basic.Authenticator` to get the
+same protections.
 
 ## JWT
 
@@ -124,7 +128,13 @@ protections.
   token's `alg` — a key without one verifies nothing — and an asymmetric key
   must pass `PublicKey.Validate` (RSA of at least 2048 bits, the algorithm's
   curve, a public key: a private key or a `jose.JSONWebKey` wrapper verifies
-  nothing). A `kid` shared by several keys designates none.
+  nothing; an Ed25519 key must have a canonical y-coordinate, RFC 8032
+  §5.1.3, that is not one of a point of small order — forgeries verify
+  against the all-zero key and the identity point; a y-coordinate of no
+  point of the curve is not detected, and verifies nothing). A `kid` shared
+  by several keys designates none.
+  RSASSA-PSS signatures must use a salt of the hash size (RFC 7518 §3.5;
+  go-jose alone accepts any).
 - **Claim smuggling** (RFC 7519 §4, §7.3, §10.1.1) — claims are decoded
   case-sensitively, by go-jose's decoder, into `StandardClaims` and into the
   caller's `claimsOut` alike. A claims set whose member names repeat —
@@ -137,8 +147,12 @@ protections.
   not-before check.
 - **Oversized and malformed tokens** — a token over
   `DefaultMaxTokenSize` (16 KiB, `WithMaxTokenSize`) is refused before any
-  decoding (go-jose decodes a header at about 100 times its size before
-  checking the algorithm); only the canonical compact serialization is
+  decoding, and so is a JOSE header that decodes to more than 4 KiB,
+  whatever the token bound: go-jose decodes the header into maps, 70 to 260
+  times its size depending on its shape, before checking the algorithm
+  (about 1 MiB and 1 ms at the bound, `BenchmarkVerifyHostileHeader`), and
+  the payload is only base64-decoded before the signature is verified;
+  only the canonical compact serialization is
   accepted (unpadded base64url, no whitespace, zero pad bits), with a strict
   JSON header that uses neither `crit` nor `b64` (RFC 7515 §4.1.11, RFC 7797
   §7: a JWT never uses `b64: false`). Values copied from a token into errors
@@ -181,6 +195,23 @@ keys by `kid` against a JWKS provider (static or remote).
   only when the resource server's audience is never the `client_id` of a
   client of that issuer. Untyped access tokens are never accepted by
   `BearerVerifier`. `NewVerifier` keeps these checks opt-in for other JWTs.
+- **Client tokens versus resource-owner tokens** (RFC 9700 §4.15) — a
+  `client_credentials` token's `sub` is its client ID (RFC 9068 §2.2), so a
+  client registered under a user's subject would get a token naming that
+  user. `StandardClaims.ClientID` carries `client_id`, and the principal of
+  `BearerVerifier` is an `AccessTokenPrincipal` whose `SubjectIsClient()`
+  reports `sub == client_id`: refuse resource-owner data when it is true.
+  It is a refusal rule only — a user whose subject equals the ID of the
+  client they use reports true as well — so grant client privileges by
+  `ClientID()` and scopes. Amazon Cognito's client-credentials tokens are
+  classified alike; Keycloak (service-account UUID), Auth0 (`…@clients`),
+  Okta and Microsoft Entra ID give client tokens subjects of their own and
+  always report false. A token without `client_id` reports false too: with
+  an issuer that sets `sub` to the client ID but omits `client_id`, the
+  resource server cannot tell the two kinds apart and relies on disjoint
+  client and user identifiers only. Check the principal's type with a
+  checked assertion: another authenticator, or the anonymous fallback,
+  gives another principal.
 - **Remote key sets** — `NewRemoteJWKS` fetches through
   [`outbound`](#outbound-requests-ssrf): https only, publicly routable
   destinations judged at dial time, no redirect, no proxy, 10 s and 1 MiB.
@@ -208,6 +239,11 @@ keys by `kid` against a JWKS provider (static or remote).
   error for a key unfit for its algorithm (RSA under 2048 or over 4096 bits,
   another curve, a public key, an HMAC secret shorter than its hash); KMS and
   HSM keys (`jose.OpaqueSigner`) are checked through their public half.
+  Every token carries its key's `KeyID` as `kid` (RFC 7515 §4.1.4) — HMAC
+  tokens included, so HMAC keys rotate like the others. An opaque PS* signer
+  is checked at every signature: one whose salt is not the hash size —
+  go-jose's `cryptosigner.Opaque` over an in-process key — makes `Sign` fail
+  with `ErrInvalidKey`, so no token is issued that verifiers refuse.
   `MarshalJWKS` refuses an RSA key over 4096 bits too. The 4096-bit cap is
   go-jose's since v4.1.6: a larger published key breaks its consumers — this
   library's remote key sets and `oidc/client` ignore it, go-jose's
@@ -219,8 +255,10 @@ keys by `kid` against a JWKS provider (static or remote).
   `IssuerResolver` must return a non-empty audience for JWT access tokens.
 - **Token strings are not unique** — an ECDSA signature has a second valid
   form (RFC 7518 §3.4 has no low-S rule; refusing it would refuse half of
-  the legitimate tokens): never key a cache, replay check or deny-list on
-  the token string — use `jti`.
+  the legitimate tokens, and normalising this package's own signatures
+  would not remove the twin anyone can compute): never key a cache, replay
+  check or deny-list on the token string — use `jti`, or accept only the
+  string the store holds (`WithActiveTokenCheck`).
 
 ## OAuth2
 
@@ -253,7 +291,11 @@ keys by `kid` against a JWKS provider (static or remote).
   for `code`, `implicit` for `token`) before the extension and the
   `ConsentFunc` run;
   `client_credentials` refuses every client that is not confidential (RFC
-  6749 §4.4); a consent narrows the requested scope, never broadens it; a
+  6749 §4.4), and its tokens' `Subject` is the client ID (RFC 9068 §2.2) —
+  a resource server reading the store tells them from a resource owner's by
+  `AccessToken.ClientID == AccessToken.Subject` (or an empty
+  `ExtensionData`), and keeps client IDs out of the user-subject namespace
+  when clients choose them (RFC 9700 §4.15.1); a consent narrows the requested scope, never broadens it; a
   refresh token goes only to a client declaring `refresh_token` (RFC 9700
   §4.14.2), and a refresh issues an access token only within the client's
   current scope registration, so shrinking a registration takes effect at
@@ -322,7 +364,8 @@ keys by `kid` against a JWKS provider (static or remote).
   a non-consuming lookup in every store, and refusing a code that has
   leaked is the conservative outcome (RFC 6749 §4.1.2 requires refusing a
   reused code). Keep codes out of logs and `Referer` headers, and
-  short-lived (`AuthorizeConfig.CodeTTL`).
+  short-lived (`AuthorizeConfig.CodeTTL`, at most 10 minutes: RFC 6749
+  §4.1.2 — `AuthorizeHandler` panics on a longer one).
 - **Atomic single-use** — `ConsumeAuthorizationCode` is atomic in every
   `Storage` implementation, and so are the token writes: `SaveTokenPair`
   and `RotateRefreshToken` persist a whole pair or nothing, gated by the
@@ -352,7 +395,7 @@ keys by `kid` against a JWKS provider (static or remote).
   Redis family key, or a SQL family row deleted before its `expires_at`,
   lets the in-flight exchange recreate the family active. Stores keep a
   consumed code, hashed and flagged, at least until it expires — Redis
-  expires the key with the code, SQL rows stay until your cleanup, the
+  expires the key with the code, SQL rows stay until `PurgeExpired`, the
   memory store keeps them for good — so a replay is recognized for the
   code's lifetime (`AuthorizeConfig.CodeTTL`, 10 minutes by default); a
   later one is refused like any replay, and revokes nothing. A failed
@@ -504,14 +547,28 @@ keys by `kid` against a JWKS provider (static or remote).
   apps listen on an ephemeral port — and the code is bound to the URI
   requested. `http://localhost` gets no such variance (RFC 8252 §8.3
   recommends the IP literal). The registered URI a request resolves to must
-  pass `oauth2.ValidateRedirectURI` — absolute, no fragment, a host, no
-  userinfo and a port within 1–65535 for http(s), a private-use scheme
-  holding a "." (RFC 8252 §8.4, which also rules out `javascript:`, `data:`
-  and `urn:ietf:wg:oauth:2.0:oob`), a query naming no
-  response parameter — or the request gets a bare 400, never a redirect
-  (RFC 6749 §3.1.2.4); run the same function when registering clients.
-  Responses keep the registered query byte for byte (RFC 6749 §3.1.2),
-  and the implicit flow appends its fragment to a URI that has none.
+  pass `oauth2.ValidateRedirectURI` with the server's profile — absolute,
+  no fragment, a host, no userinfo and a port within 1–65535 for http(s), a
+  private-use scheme holding a "." (RFC 8252 §8.4, which also rules out
+  `javascript:`, `data:` and `urn:ietf:wg:oauth:2.0:oob`), a query naming
+  no response parameter, and, under `Profile20BCP` and `Profile21Draft`, no
+  http but the loopback IP literals `http://127.0.0.1` and `http://[::1]`
+  (RFC 9700 §2.6: authorization responses never travel unencrypted;
+  `localhost` is refused too) — or the request gets a bare 400, never a
+  redirect (RFC 6749 §3.1.2.4); run the same function, with the same
+  profile, when registering clients. Responses keep the registered query
+  byte for byte (RFC 6749 §3.1.2), and the implicit flow appends its
+  fragment to a URI that has none. A response answered in the query ends
+  with the fragment `#_` (RFC 9700 §4.1.3), so that browsers do not carry
+  the fragment of the authorization request — chosen by whoever crafted the
+  link — on to the client's page; clients parse the redirect as a URL.
+- **Implicit tokens never name their client** — a `client_credentials`
+  token names the client in `sub` (RFC 9068 §2.2): the implicit flow
+  refuses to mint an access token whose subject equals the client's ID — a
+  redirected `server_error`, cause `oauth2.ErrSubjectIsClient` in
+  `OnError`, nothing persisted — so that `sub == client_id` marks a token
+  without resource owner exactly (RFC 9700 §4.15.1). Keep client IDs and
+  subjects disjoint.
 - **Open redirection** — RFC 9700 §4.11.2: a registered client controlling
   its redirect URI could send users an erroneous request (an invalid scope)
   or a `prompt=none` one, and have the authorization server redirect them
@@ -522,9 +579,16 @@ keys by `kid` against a JWKS provider (static or remote).
   interface (`login_required`, `interaction_required`,
   `account_selection_required`, `consent_required`) — is a bare error page,
   never redirected. Without it, every registered client is trusted (RFC 6749
-  §4.1.2.1 redirects errors once the redirect URI is validated). Once the
-  resource owner authenticated, the code and an explicit `access_denied` are
-  redirected to every client.
+  §4.1.2.1 redirects errors once the redirect URI is validated) — a
+  deliberate deviation from the RFC 9700 §4.11.2 MUST ("The authorization
+  server MUST always authenticate the user first … before redirecting the
+  user"), even under `Profile20BCP` and `Profile21Draft`, which
+  `TrustedRedirect` closes. It rests on how clients are registered: the
+  library has no dynamic client registration (RFC 7591, the attacker's
+  path in §4.11.2), so every client comes from the deployment's own
+  registry, and OpenID Connect Core §3.1.2.6 expects `prompt=none` refusals
+  to be redirected. Once the resource owner authenticated, the code and an
+  explicit `access_denied` are redirected to every client.
 - **Authorization endpoint pages** — the `ConsentFunc` renders the login
   and consent pages, but every response of `/authorize` carries
   `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`
@@ -580,17 +644,21 @@ keys by `kid` against a JWKS provider (static or remote).
   several authorization servers — or to several realms of one
   `IssuerResolver` — compares it with the issuer it sent the request to and
   aborts on a mismatch (RFC 9700 §4.4.2.1), the defense RFC 9700 prefers to
-  distinct redirect URIs. The issuer must therefore be a stable https URL
-  without query or fragment (RFC 9207 §2): the server sends it as the
-  resolver returns it. The one response without `iss` is the `server_error`
-  answering an `IssuerResolver` failure — no issuer is known then. RFC 9207
-  §2 asks for `iss` in error responses too, and §2.4 has RFC 9207 clients
-  reject a response without it, so the independent code review of #84
-  recommended a bare 500 instead; the redirect is kept so that RFC 6749
-  clients learn of the failure (RFC 6749 §4.1.2.1 `server_error`), and RFC
-  9207 clients discard it as they discard any response they cannot
-  attribute — a documented deviation on a server-failure path that issues
-  nothing.
+  distinct redirect URIs. The server validates the issuer on every request
+  (RFC 8414 §2, RFC 9207 §2: https, a host, no user info, query or
+  fragment, a valid port, the form Go's `net/url` writes; http on a
+  loopback host only with `ServerConfig.AllowInsecureLoopbackIssuer`, for
+  development — spellings RFC 3986 §6.2 holds equivalent but `net/url`
+  keeps, such as an upper-case host or `:443`, are accepted: use the RFC
+  3986 normal form, as relying parties normalizing the URL compare `iss`
+  with it): `NewServer`
+  refuses an invalid `StaticIssuer` (`oauth2.ErrInvalidIssuer`), and an
+  `IssuerResolver` that fails or returns an invalid issuer makes the request
+  an outage — a bare 500 at `/authorize`, never redirected and before any
+  client is loaded, `server_error` at `/token`, `/introspect` and the
+  metadata, `503` at `/revoke`. No authorization response is ever sent
+  without `iss`, and none goes to a client whose issuer binding could not be
+  checked.
 
 ### Protocol extensions
 
@@ -720,7 +788,11 @@ MySQL tables use InnoDB, Redis is a standalone server or a Sentinel primary
 (not Cluster) running 6.0 or later with `maxmemory-policy noeviction`, no
 family row or key is deleted before it expires, and durability is the
 backend's: a revocation acknowledged by a primary that fails before
-persisting or replicating it can be lost in a failover. CI checks these
+persisting or replicating it can be lost in a failover. `CheckDeployment`
+checks what the server reports of them — on MySQL the engine, the binary
+key columns and a strict `sql_mode` (`Migrate` runs it), on Redis the
+version, the eviction policy and cluster mode — and the Redis store's
+`New` refuses a Cluster or Ring client. CI checks these
 guarantees on SQLite and, in its "Store suites (real backends)" job
 (`make test-backends`), on PostgreSQL 16, MySQL 8.0 and 8.4, MariaDB 11.4
 (`internal/interop/sqlstores`) and Redis 7.4 (the conformance suite of
@@ -735,18 +807,24 @@ resource server that verifies JWT access tokens offline, from their
 signature and claims (`jwtsec.BearerVerifier`): such a token stays valid
 until its `exp`, whatever happened to its family — including the tokens
 revoked after an authorization-code replay: deleting or flagging store
-records never invalidates a signature. The RFC 9068 payload the
-`jwtsec` signer emits carries a token identifier (`jti`) but no family, and
-no deny-list is shipped. RFC 7009 §2.1 acknowledges such a
+records never invalidates a signature. RFC 7009 §2.1 acknowledges such a
 propagation delay and asks implementations to minimize it; its §3 leaves
 immediate revocation of self-contained tokens to non-standardized backend
 interaction, and suggests short-lived access tokens instead. To bound the
 window:
 
 - keep `grant.Config.AccessTTL` short when access tokens are JWTs;
-- for high-value operations, validate the token against the authorization
-  server — RFC 7662 introspection, or `LookupAccessToken` when the resource
-  server shares the store — rather than offline;
+- give `BearerVerifier` that backend interaction,
+  `jwtsec.WithActiveTokenCheck`: it runs after every other check, in a
+  `jwtsec.BearerVerifier.ActiveTokenCheck` span, and refuses the token
+  (`ErrTokenInactive`, 401) unless the authorization server reports it
+  active. With a store shared with the authorization server, look the token
+  up by `oauth2.HashToken(nil, token)` with `LookupAccessToken` — an
+  `invalid_grant` `*oauth2.Error` means inactive, any other error means the
+  check could not be made (wrap `security.ErrUnavailable`: 503); otherwise
+  call RFC 7662 introspection. Accept only a token found active, never
+  deny-list token strings: an ECDSA token has a second valid form, which
+  the store does not know and a deny-list would miss;
 - or issue opaque access tokens, which only the store can validate.
 
 ## OpenID Provider
@@ -799,10 +877,14 @@ is, never for the protocol rules:
   consent fails closed. Wire `grant.Config.RefreshTokenScope =
   oidcprovider.ScopeOfflineAccess`: only the scope is gated, and a plain
   OAuth 2.0 grant gets refresh tokens per that setting.
-- **Token confusion** (RFC 9068 §5, RFC 8725 §3.12): an ID Token's audience
-  is the client ID, and an access token whose audience equals the requesting
-  client's ID is refused at issuance — another client's ID is not compared,
-  so keep every `IssuerResolver` audience apart from all client IDs; JWT
+- **Token confusion** (RFC 9068 §5, RFC 8725 §2.8, §3.11, §3.12): an ID
+  Token's audience is the client ID, and every code exchange and refresh
+  whose access-token audience is the requesting client's ID, or that of a
+  client registered at the issuer that declares `authorization_code`, is
+  refused (`server_error`) — the first tokens of `client_credentials` and
+  `password` grants are checked only through the exchanges of the same
+  issuer, so keep every
+  `IssuerResolver` audience apart from relying parties' client IDs; JWT
   access tokens are typed `at+jwt`. Resource servers require that type —
   `jwtsec.BearerVerifier` refuses a verifier without
   `WithType(TypeAccessToken)` — so an ID Token is never accepted as an
@@ -814,7 +896,8 @@ is, never for the protocol rules:
   `KeyRing.Published`: one `jwks_uri` serves both (RFC 9068 §4).
 - **Claims and accounts.** Only the claims the request and the end-user
   allow are released, and a `ClaimsSource` cannot override a protocol claim
-  — not even under a case variant (`SUB`, `ſub`, `s.u.b`, `iß`, `ïss`) that a
+  — not even under a case variant (`SUB`, `ſub`, `s.u.b`, `iß`, `ïss`) or a
+  `#` alias (`sub#x`, `s#ub-fr`, `email#verified`) that a
   relying party matching names case-insensitively (Go's `encoding/json`
   among them) or normalizing them to camelCase would read as `sub` or
   `iss`. Other spellings of known claims
@@ -823,9 +906,10 @@ is, never for the protocol rules:
   every application claim relying parties decide on in
   `Config.ClaimsSupported`, and keep the claim names end-users choose apart
   from them (see [oidc-provider.md](oidc-provider.md#claims)).
-  `ErrUnknownSubject` stops an OpenID grant at its next exchange; plain
-  OAuth 2.0 grants carry no context and are not checked, so disabling an
-  end-user must also revoke their token families.
+  `ErrUnknownSubject` stops an OpenID grant, or a plain OAuth 2.0 grant
+  `Provider.AuthorizeHandler` approved, at its next exchange; other plain
+  grants and issued access tokens are not checked, so disabling an end-user
+  must also revoke their token families.
 - **UserInfo serves personal data** to bearer tokens of OpenID grants of the
   request's issuer only, with `Cache-Control: no-store`. Allow browser
   origins (CORS) deliberately.
@@ -861,7 +945,14 @@ mapping, the deployment and rollover runbooks, and the test evidence.
   (`FetchIdentityProviderMetadata`, `MetadataSource`) or configured
   directly. Importing is the act of trust: a signature embedded in the
   metadata is not verified, and an aggregate (`EntitiesDescriptor`) is only
-  accepted with a pinned entity ID.
+  accepted with a pinned entity ID. Each imported certificate is trusted as
+  a signing key by itself, without chain building: a signing
+  `KeyDescriptor` carrying several certificates (a chain), or a key value
+  that is not its certificate's key, is refused, and a
+  CA or intermediate certificate must never be listed, not even in a
+  descriptor of its own — its key would sign any user in (Metadata
+  Interoperability Profile §2.5.1; the §2.6.1 deviations are listed in
+  [saml-sp.md](saml-sp.md#34-metadata-trust)).
   Nothing in a response extends that trust: the `Issuer` must equal the
   connection's entity ID, and a `KeyInfo` certificate only *selects* one of
   the trusted certificates (it must equal it exactly). A `KeyInfo` without
@@ -871,8 +962,13 @@ mapping, the deployment and rollover runbooks, and the test evidence.
   verified as one without `KeyInfo`.
 - **What is verified is what is used.** gosaml2 and goxmldsig verify the
   signature and decode the identity from the verified canonical bytes; no
-  identity data is read from the raw document, so a comment injected in a
-  `NameID` (the CVE-2017-11427 class) cannot truncate it. Before
+  identity value is read from the raw document (only whether a
+  `ProxyRestriction` carries a `Count`, whose value is the verified one),
+  so a comment injected in a `NameID` (the CVE-2017-11427 class) cannot
+  truncate it. The Response envelope (`Issuer`, `Destination`,
+  `InResponseTo`, `IssueInstant`) and the `Status` are signed only when
+  the Response is; unsigned, they only add refusals
+  ([guide](saml-sp.md#31-signatures-and-what-is-read-from-where)). Before
   verification, a structural profile pins the single `Assertion` as a child
   of the `Response`, unique `ID`s and the placement of every signature, so
   signature-wrapping attacks have nothing to wrap (see
@@ -1031,10 +1127,12 @@ IdP to send one assertion carrying a persistent NameID:
   navigations — Fetch Metadata's `Sec-Fetch-Site` is `same-origin` or
   `none` (typed URL, bookmark); refuse `cross-site` and `same-site` — or
   from a CSRF-protected POST. `examples/saml-sp` does the former and
-  accepts requests without the header, so browsers older than Fetch
-  Metadata keep working but stay exposed; a strict deployment refuses a
-  missing header too. The browser suite (BR8) shows both
-  ([guide](saml-sp.md#5-sessions-and-logout)).
+  also refuses a request without the header, which a login forced in a
+  browser without Fetch Metadata would be: those browsers (Safari and iOS
+  before 16.4) cannot sign in to it, the header reaches only https (or
+  loopback) sites (Fetch Metadata §3), and `none` still admits a login
+  forced through a link opened from another application. The browser suite
+  (BR8) shows the refusals ([guide](saml-sp.md#5-sessions-and-logout)).
 - **The ACS location is checked** (Core §3.2.2, Bindings §3.5.5.2): the
   request must have been received at the connection's ACS URL — the same
   escaped path, the same host (`r.Host`, never a forwarding header), no
@@ -1222,8 +1320,11 @@ session store to compromise or scale.
   `Secure`.
 - **Shadowing cookies** — when a request carries several cookies of the
   session's name and more than one opens as a valid session, it has no
-  session: a tossed cookie can deny a session (until it expires), never
-  swap it. Copies of one session count as several — they can differ, as a
+  session: a tossed cookie next to the user's own denies it (until it
+  expires). A browser without a session of its own carries the tossed
+  cookie alone and is signed into the planted session — login CSRF —:
+  with a name that is not `__Host-` (a `Domain`, another `Path`), a sibling
+  host can do that, so keep the default name wherever possible. Copies of one session count as several — they can differ, as a
   copy planted before a sign-in without `Rotate` does — while expired or
   undecodable ones do not count. With the default `__Host-` name no other
   host can toss one at all. Stale duplicates have the same effect: after
@@ -1245,7 +1346,11 @@ session store to compromise or scale.
   `Session.GetInt64`): a 64-bit ID never loses precision through a float64.
   Treat a value that is present but unreadable as a refusal, not as absent.
 - **CSRF** — the synchronizer-token helper (`CSRFToken` / `VerifyCSRF`)
-  compares tokens in constant time, but it is a check, not a policy: call
+  renders the session's secret masked anew on every call — a fresh random
+  mask XORed with it, so that a compression side channel (BREACH) never
+  sees the same secret twice — and compares the unmasked token in constant
+  time; render `CSRFToken(s)`, never the `Session.CSRFToken` field, which
+  does not verify. It is a check, not a policy: call
   `VerifyCSRF` on every state-changing request a cookie session
   authenticates, never change state on GET, and put `net/http`'s
   `CrossOriginProtection` (Sec-Fetch-Site and Origin checks) in front of the
@@ -1300,30 +1405,45 @@ are attacker-influenced.
   browser. The store is trusted for availability and single consumption
   only. The transaction keys are secrets like a session key: 32 bytes or
   more from a cryptographic source, shared by every instance serving
-  callbacks, never logged (`Config` and `*Client` redact them with every
-  `fmt` verb and in `slog`). Rotate them in three steps — add the new key last on every
+  callbacks, never logged (they are `oidcclient.Secret` values, which never
+  print, log nor encode). Rotate them in three steps — add the new key last on every
   instance, move it first, remove the old one once `TransactionTTL` has
   elapsed: the first key protects new transactions, every key is accepted.
 - **Single use** — `TransactionStore.Consume` removes the transaction
   atomically, unknown first, then expired whatever the binding, then a
   binding mismatch, which keeps the transaction so that a leaked state
-  cannot burn the victim's login. A replayed callback finds nothing and
-  never reaches the token endpoint.
+  presented from another browser cannot burn the victim's login. A
+  replayed callback finds nothing and never reaches the token endpoint.
+  An authorization response is not authenticated, though: whoever learns
+  the state can send the victim's own browser — which presents the
+  binding cookie on a top-level navigation — to the callback with it, and
+  that request expires the cookie (and, with an error or a bogus code,
+  consumes the transaction): the login fails and the user starts over. Keep
+  the state out of logs — `AuthRequest` prints and logs without it.
 - **Mix-up attacks** (RFC 9700 §4.4) — give every connection its own
   redirect URI, distinct from every other connection's (by scheme, host,
   port, path or query parameter): `Complete` refuses a response received on
   another URL than the connection's redirect URI, and a transaction of
   another connection, issuer, client, redirect URI or response mode. A
-  provider advertising RFC 9207 must also send the `iss` parameter,
-  compared with its issuer. Never route callbacks by the state value.
+  provider advertising RFC 9207 — or declared to send it with
+  `Config.RequireIssParameter` — must also send the `iss` parameter,
+  compared with its issuer; a response carrying `iss` from another provider
+  is discarded (RFC 9207 §2.4). Never route callbacks by the state value.
   Distinct redirect URIs leave the gap RFC 9700 §4.4.2.2 names — an
   attacker registering, at the honest provider, a client with the redirect
-  URI of its own connection; RFC 9207 closes it, so prefer providers that
-  support it. Behind a reverse proxy, `HandleCallback` compares the Host
+  URI of its own connection, so that the honest response lands on the
+  attacker's connection. `RequireIssParameter` closes it on the connection
+  that receives the response: set it on every connection a tenant
+  configures (the application's setting, never the tenant's), and work only
+  with providers that send `iss`. Behind a reverse proxy, `HandleCallback` compares the Host
   header the proxy forwards: preserve it, or give `Complete` the public
   URL.
 - **ID Token** — validated per OpenID Connect Core §3.1.3.7 before anything
-  is returned: asymmetric algorithms only (HMAC and `none` refused), `typ`
+  is returned: RS256 — or the algorithm registered for the client, named in
+  `Config.Algorithms` (OpenID Connect Core §3.1.3.7 step 7) — asymmetric
+  algorithms only (HMAC and `none` refused; PS256/384/512 with a salt as
+  long as the hash, RFC 7518 §3.5; Ed25519 keys canonical and not of small
+  order, RFC 8032 §5.1.3, RFC 8725 §3.4), `typ`
   absent or `JWT` (an RFC 9068 `at+jwt` access token is refused), keys from
   the configured issuer's `jwks_uri` only (`jku`, `x5u`, `jwk` and `x5c`
   are refused, see below) through a bounded cache that refetches once, rate
@@ -1365,8 +1485,9 @@ are attacker-influenced.
   sharing the prefix. SameSite is Lax for the `query` response mode — the callback
   is a top-level GET — and None for `form_post`, whose cross-site POST
   carries no Lax cookie; an opt-in headless-Chrome test checks both.
-  `InsecureCookies` drops Secure for local http development only, and is
-  refused with `form_post`.
+  `InsecureCookies` drops the prefix and Secure for local http development
+  only: `New` refuses it unless the redirect URI is http — on a loopback
+  host, the only http redirect URI accepted — and with `form_post`.
 - **CSRF** — exempt the callback route from CSRF middleware in `form_post`
   mode: the cross-site POST is the protocol, the binding cookie its
   defense. Start logins on a user action from the application's own
@@ -1404,13 +1525,14 @@ are attacker-influenced.
   (discovery and JWK Set requests only within the origin requested);
   `UserInfo` sends an identity's access token only to the UserInfo
   endpoint of the connection that issued it, and returns claims only when
-  their `sub` is the identity's. Every `fmt` verb and `slog` redact
-  secrets (`%p` of a non-pointer value excepted: fmt prints the fields
-  before any method), and so does `encoding/json` for `Config`,
-  `AuthRequest` and `Callback` — which matters to `slog`'s JSON handler,
-  which encodes a nested value with `encoding/json`. `Identity` and
-  `Tokens` deliberately encode their tokens (applications persist them),
-  `UserInfo` its claims: never log them nested in another value.
+  their `sub` is the identity's. Every credential is an
+  `oidcclient.Secret`: every `fmt` verb, `slog` and `encoding/json` render
+  it `REDACTED` — also when fmt reaches it by reflection through an
+  unexported field, where it prints as an address — and `Reveal()` is the
+  only way to its value; a reflection dumper that follows pointers without
+  calling methods (testify's failure diffs) prints it, and `encoding/gob`
+  refuses any value holding one. `Identity` encodes its claims and `UserInfo` its
+  claims (personal data): never log them nested in another value.
 - **Caveats** — sending `acr_values` makes `acr` required, among the
   requested values; a public client (`none`) requires the provider to
   advertise S256. `github.com/coreos/go-oidc` was evaluated and rejected:
@@ -1457,7 +1579,10 @@ network:
   and any scoped (zoned) address. IPv4-mapped IPv6 addresses and NAT64
   (`64:ff9b::/96`) addresses are judged on the IPv4 address they reach;
   IPv6 is limited to `2000::/3` minus its special-purpose blocks (Teredo,
-  6to4, documentation), so an unknown or future reservation is refused.
+  6to4, documentation), so an unknown or future reservation is refused,
+  and an address with an ISATAP interface identifier (RFC 5214 §6.1),
+  which an ISATAP router tunnels to the IPv4 address it embeds, is refused
+  from any prefix.
 - **URLs** must be https (http only with `AllowHTTP`, for development), carry
   no userinfo, and name an ASCII host: non-ASCII names (which `net/http`
   would map to another name before dialing), percent-encoded or
@@ -1481,20 +1606,24 @@ network:
 
 Exemptions are explicit: `AllowedPrefixes` for an on-premises identity
 provider's subnet (or `outbound.LoopbackPrefixes()` in tests). Any port
-is allowed by default; restrict ports and hosts in `CheckURL`, and deny
-specific public addresses in `CheckAddr`. Only the well-known NAT64 prefix
-is decoded: on a network translating a network-specific prefix (RFC 6052),
-refuse that prefix in `CheckAddr`, or its addresses reach the private IPv4
-addresses they embed.
+is allowed by default: restrict hosts in `CheckURL`, and ports and
+specific public addresses in `CheckAddr`, which sees the numeric address
+and port actually dialed. `CheckURL` sees a canonical port too — decimal
+without leading zeros, absent for the scheme's default — so a port check
+there holds against `:022`, but compare numbers, not strings. Only the
+well-known NAT64 prefix is decoded: on a network translating a
+network-specific prefix (RFC 6052), refuse that prefix in `CheckAddr`, or
+its addresses reach the private IPv4 addresses they embed.
 
 Host names ending in a number (`127.1`, `2130706433`, `0x7f.1`) are refused
 before `CheckURL`: resolvers read them as IPv4 addresses, so a host check
-would vet another name than the one dialed. A refused destination is never
-named in an error, but the errors of allowed destinations may name their
-resolved address and port, and every error tells whether a name is
-refused: when tenants supply URLs ("test this connection"), log the error
-and show them a generic message, or the error text becomes an oracle on
-the internal network.
+would vet another name than the one dialed. A dial error never names the
+resolved address and port, nor the resolver's address — a refused
+destination, a refused connection, a timeout, a resolver failure keep only
+their cause —, but an error after the connection (a reset, a TLS failure)
+may, and every error tells whether a name is refused: when tenants supply
+URLs ("test this connection"), log the error and show them a generic
+message, or the error text becomes an oracle on the internal network.
 
 ## Credentials in header fields only
 
@@ -1517,6 +1646,75 @@ engine that accepts a cookie session authenticates requests an attacker's
 page can trigger. Protect every state-changing endpoint reached with a
 cookie session against CSRF, and prefer one engine per audience (browser
 pages, APIs) so that an API never authenticates an ambient cookie.
+
+## Attempt limiting
+
+`security.AttemptLimiter` is the online-guessing control of NIST SP
+800-63B-4 §3.2.2 and the brute-force protection RFC 6749 §2.3.1 and §4.3.2
+require of the OAuth 2.0 endpoints that check a secret. A verifier calls
+`Allow` before it checks the credentials and `Record` with the outcome
+after:
+
+- **Reserve, then settle — once per attempt.** One `Allow` per attempt,
+  with one key: the limiter charges every budget it keeps for that key, the
+  per-source one included. `Allow` counts the attempt as failed until
+  `Record` settles it, so a burst of concurrent guesses cannot all pass the
+  check before the first failure is known. Concurrent legitimate attempts
+  hold reservations too: size the allowance above a client's concurrency,
+  or authenticate once and carry a session or a token. A lost `Record`
+  keeps the charge: it errs toward limiting.
+- **Fail closed.** A refusal wraps `ErrTooManyAttempts`: HTTP 429 Too Many
+  Requests with `Retry-After` and `Cache-Control: no-store` (RFC 6585 §4),
+  gRPC and Connect `ResourceExhausted`. A limiter that cannot decide (a
+  shared store is down) returns an error wrapping `ErrUnavailable` — 503 —,
+  and any other error refuses the attempt too.
+- **The key.** `AttemptKey` names the credential type (`Realm`), the
+  claimed identity (`Subject`) and the client address (`Source`). The
+  subject is client input — even a password typed in the username field —:
+  the key prints it `REDACTED`, and `throttle` stores only a hash of it.
+  Normalize the subject the way your account store does (case, Unicode
+  form): every variant counted apart multiplies the allowance.
+- **The source.** `httpsec`, `grpcsec` and `connectrpcsec` store the
+  transport peer as the client address (`security.ClientAddrFromContext`).
+  Behind a reverse proxy every request comes from the proxy: store the
+  client address it forwards with `security.WithClientAddr` in a middleware
+  or interceptor that runs before the adapter — taken from the hop your
+  trusted proxy appended (the right-most `X-Forwarded-For` entry it wrote,
+  or RFC 7239 `Forwarded`), never the left-most entry, which the client
+  chooses. Outside the adapters (a form login calling `Authenticate`, an
+  OAuth 2.0 endpoint), read the address the same way: from the context
+  first (`security.ClientAddrFromContext`), then from the transport peer
+  (`security.ParseClientAddr(r.RemoteAddr)`).
+
+`throttle.MemoryLimiter` charges every attempt to three budgets, checked
+and charged together, a refusal charging none: per subject and source (10
+failures, then one every 90 s), per subject from every source (100, then
+one every 36 s — the per-account limit) and per source against every
+subject (100, then one every 9 s — spraying). IPv6 sources count per /56
+(RFC 6177), IPv4 per address; an unknown source only meets the per-subject
+budget. A success clears its own (subject, source) failures and refunds its
+own charge elsewhere — it does not reset the per-subject budget, which
+other sources keep spending. The table holds at most `MaxKeys` entries
+(100 000, about 12 MiB); when it is full the least throttled entry is
+forgotten, never one of the attempt being charged.
+
+Trade-offs to choose knowingly:
+
+- The per-subject budget lets a distributed attacker lock an account out
+  while the attack lasts. Keep it for passwords (NIST requires a
+  per-account limit); turn it off (`Limit{Failures: throttle.Unlimited}`)
+  for credentials that cannot be guessed, such as OAuth 2.0 client secrets,
+  whose client identifiers are public. Use one limiter per credential type.
+- The per-source budgets are shared by every client behind one IPv4
+  address or inside one IPv6 /56: a NAT, a proxy, providers that number
+  customers inside one /56, a NAT64 or SIIT translator (store the embedded
+  IPv4 address with `security.WithClientAddr`).
+- An unknown source meets only the per-subject budget: with it off, `Allow`
+  refuses the attempt as unavailable (503) — supply the client address.
+- It is a throttle, not the lock-out of NIST §3.2.2 ("no more than 100 …
+  by disabling that authenticator"), and it lives in one process. A global
+  or permanent limit needs an `AttemptLimiter` over a shared store, or an
+  account flag your loader reports locked.
 
 ## Authorization
 
@@ -1611,13 +1809,16 @@ span catalog.
 
 ## Toolchain and supply chain
 
-- **Go toolchain.** Every module requires Go 1.27.3 (its `go` line). The
+- **Go toolchain.** Every module requires Go 1.27.4 (its `go` line). The
   library cannot be built with a toolchain carrying the standard-library
-  advisories fixed up to go1.27.3: HTTP/2 server crashes and request
+  advisories fixed up to go1.27.4: HTTP/2 server crashes and request
   smuggling in `net/http`, `crypto/tls`, `encoding/asn1`, `net/url`,
-  `encoding/xml`, and the distrust of compromised intermediate certificates
+  `encoding/xml`, the distrust of compromised intermediate certificates
   in `crypto/x509` (GO-2026-6809), which every TLS client path of the
-  library reaches. Build and ship with the latest Go patch release, and run
+  library reaches, and the HTTP/1 server crash of the `MaxBytesReader`
+  header race in `net/http` (GO-2026-6859), which the OAuth2 endpoints,
+  the OpenID Connect client callback and the SAML ACS reach (they bound
+  request bodies with `http.MaxBytesReader`). Build and ship with the latest Go patch release, and run
   `govulncheck` on your application: which advisories matter depends on the
   code you call.
 - **Vulnerability scanning.** The `govulncheck` workflow scans every module
@@ -1663,7 +1864,7 @@ span catalog.
 
 ## Operator checklist
 
-- [ ] Build with Go 1.27.3 or later, the latest patch release, and run
+- [ ] Build with Go 1.27.4 or later, the latest patch release, and run
       `govulncheck` on your application.
 - [ ] Pick a password hasher and review its cost against current hardware;
       raise its limits (`WithArgon2idLimits`, `WithBCryptMaxCost`) before
@@ -1671,8 +1872,11 @@ span catalog.
 - [ ] HTTP Basic: build each `basic.Authenticator` once, configure its hasher
       with the parameters of the stored hashes (and implement
       `basic.PasswordRehasher`), bound the request time
-      (`http.TimeoutHandler`), and rate-limit failed attempts per account
-      and per client in front of it.
+      (`http.TimeoutHandler`), and limit failed attempts per account and
+      per client (`basic.WithAttemptLimiter`).
+- [ ] Behind a reverse proxy, store the client address it forwards
+      (`security.WithClientAddr`, from the hop your proxy appended) before
+      the transport adapters: attempt limits key on it.
 - [ ] Rotate JWT signing keys; expose them through a JWKS endpoint
       (`oidc/provider` serves one).
 - [ ] Keep the JWT allowlist asymmetric unless you truly need HMAC.
@@ -1694,11 +1898,16 @@ span catalog.
       upgrade.
 - [ ] When third parties register clients, set
       `AuthorizeConfig.TrustedRedirect`, so that errors before
-      authentication never redirect to a client you do not trust.
+      authentication never redirect to a client you do not trust — without
+      it, the server deviates from the RFC 9700 §4.11.2 MUST.
 - [ ] Validate every redirect URI at registration with
-      `oauth2.ValidateRedirectURI`; register native apps with a reverse
-      domain name scheme (`com.example.app:/cb`) or a loopback IP literal
-      (`http://127.0.0.1/cb`).
+      `oauth2.ValidateRedirectURI` and the server's profile; register web
+      clients with https and native apps with a reverse domain name scheme
+      (`com.example.app:/cb`) or a loopback IP literal
+      (`http://127.0.0.1/cb`) — never `localhost`.
+- [ ] Use an https issuer; `AllowInsecureLoopbackIssuer` is for local
+      development only. Set `ServerConfig.AdvertiseJWKSURI` only when the
+      issuer's JWK Set is served at `{issuer}/.well-known/jwks.json`.
 - [ ] Protect the request carrying the consent decision against CSRF (a
       session-bound token, or `net/http.CrossOriginProtection`); replace
       the anti-framing headers of `/authorize` only for origins you trust.
@@ -1715,12 +1924,19 @@ span catalog.
 - [ ] Give `ServerConfig.Storage` and every grant the same store, and wire
       `ServerConfig.OnError` and `grant.Config.OnError` to the same sink:
       failed family revocations are reported there.
-- [ ] With `store/sql`, periodically delete rows past `expires_at` —
-      consumed authorization codes included, never a family row before
-      it — in the deadlock-free order the package documentation gives;
-      with `store/redis`, run Redis 6.0+ standalone or behind Sentinel with
-      `maxmemory-policy noeviction`, and read from the primary only. A
-      revoked family whose state is lost before it expires can be revived.
+- [ ] With `store/sql`, schedule `Store.PurgeExpired` with the current
+      time — every few minutes — after adding the `expires_at` indexes the
+      package documentation lists; with `store/redis`, run Redis 6.0+
+      standalone or behind Sentinel with `maxmemory-policy noeviction`, and
+      read from the primary only. A revoked family whose state is lost
+      before it expires can be revived.
+- [ ] SQL stores (oauth2, OpenID Connect, SAML) whose schema your
+      migration tool applies, not `Migrate` (which runs it): call
+      `CheckDeployment` at boot and treat its error as fatal — on MySQL,
+      InnoDB tables, binary oauth2 key columns and a strict `sql_mode`.
+- [ ] `oauth2/store/redis`: call `CheckDeployment` at boot and treat its
+      error as fatal — version 6.0+, `noeviction`, no cluster mode; the
+      user needs `+info` for it.
 - [ ] Keep JWT access tokens short-lived: a store revocation does not
       reach resource servers that verify them offline.
 - [ ] Bound refresh-token families with `grant.Config.RefreshFamilyTTL` —
@@ -1740,8 +1956,10 @@ span catalog.
       from an unvalidated `Host`; a `KeySource` backed by your key store,
       rotated through `KeyRing.Published` (publish, sign, retire once the ID
       Tokens it signed have expired); access-token audiences that are never
-      client IDs; `RefreshTokenScope = offline_access`; sessions scoped to
-      their realm (and tenant), and clients to their issuers
+      relying parties' client IDs, and a `ClientStore` answering unknown IDs
+      with `(nil, nil)` or `invalid_client`; `RefreshTokenScope =
+      offline_access`; sessions scoped to their realm (and tenant), and
+      clients to their issuers
       (`IssuerBoundClient`); CSRF tokens and anti-framing headers on the
       login and consent pages; `ErrUnknownSubject` from the `ClaimsSource`
       for disabled end-users, whose token families you also revoke; every
@@ -1763,10 +1981,11 @@ span catalog.
       `CheckURL`, `RootCAs`). Enable `InsecureAllowSHA1` only for an IdP
       that cannot do better, with a plan to remove it.
 - [ ] SAML: share the transaction store and the replay cache between
-      instances (`saml/sp/store/sql` or `saml/sp/store/redis`) and purge
-      expired SQL rows. Give the SP least-privilege access to them: a Redis
-      ACL limited to its key prefix, a database user limited to its two
-      tables.
+      instances (`saml/sp/store/sql` or `saml/sp/store/redis`); with the
+      SQL store, schedule `PurgeExpired`, and call `CheckDeployment` at boot
+      when your migration tool applies its schema. Give the SP
+      least-privilege access to them: a Redis ACL limited to its key prefix,
+      a database user limited to its two tables.
 - [ ] SAML: load `samlsp.Config.TransactionKeys` from your secret store —
       the same keys on every instance, distinct from the OpenID Connect
       client's and the session keys — and rotate them by adding the new key
@@ -1815,9 +2034,11 @@ span catalog.
 - [ ] Start logins with a same-origin POST and rate limit them; exempt only
       the `form_post` callback routes from CSRF middleware.
 - [ ] Rotate an OpenID Provider's keys on its relying parties' timetable:
-      publish the next key at least an hour before it signs; after a leak,
-      withdraw the key and ask relying parties to rebuild their clients
-      (`oidc/client` keeps a withdrawn key for up to an hour).
+      publish the next key at least five minutes before it signs (more for
+      relying parties caching longer); after a leak, withdraw the key and
+      ask relying parties to rebuild their clients (`oidc/client` keeps a
+      withdrawn key for up to five minutes, up to 24 hours while its JWK
+      Set fetches fail).
 - [ ] Prefer providers that send the RFC 9207 `iss` parameter; never
       register a connection's redirect URI at another provider.
 - [ ] Serialize the refreshes of one grant across instances: providers

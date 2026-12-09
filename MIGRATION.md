@@ -41,7 +41,9 @@ standalone module): it ships the in-memory `oauth2.Storage` used for dev
 and tests. Likewise `outbound` is a sub-package of the core module: the
 SSRF-safe `*http.Client` factory the federation modules use to fetch
 configuration-supplied URLs. It depends on the standard library only and
-is the only networking code of the core. `oidc/client/storage/memory`
+is the only networking code of the core. `throttle` is another
+sub-package of the core module: the bounded, in-memory
+`security.AttemptLimiter` (standard library and core only). `oidc/client/storage/memory`
 (in-memory transaction store) and `oidc/client/storetest` (the conformance
 suite every transaction store passes) are sub-packages of the
 `oidc/client` module, as `saml/sp/storage/memory` (the in-memory
@@ -64,7 +66,8 @@ released.
 
 ```
 core (.)                ← stdlib + go.opentelemetry.io/otel
-                           (outbound/ is a stdlib-only sub-package of the core)
+                           (outbound/ and throttle/ are sub-packages of the
+                           core on the stdlib — and the core — only)
 http/                   ← core + otel
 grpc/                   ← core + otel + google.golang.org/grpc
 connectrpc/             ← core + otel + connectrpc.com/connect
@@ -479,7 +482,7 @@ issuer, and a rotation never changes the context it carries.
 
 | Before | After |
 | ------ | ----- |
-| `/authorize` resolved no issuer for the code flow (the implicit flow did, after the consent) | resolves it right after the redirect URI is trusted, for both flows: a resolver failure answers a redirected `server_error`, before the `ConsentFunc` runs; `AuthorizeRequest.Issuer` exposes it |
+| `/authorize` resolved no issuer for the code flow (the implicit flow did, after the consent) | resolves it right after the redirect URI is trusted, for both flows: a resolver failure answers a redirected `server_error`, before the `ConsentFunc` runs; `AuthorizeRequest.Issuer` exposes it — since a bare `500`, never redirected, no client loaded: see "the issuer is validated" below |
 | a code or refresh token redeemed at any issuer | `invalid_grant` (`authorization code issued by another issuer`, `refresh_token issued by another issuer`); a refused refresh consumes nothing, a code replayed at another issuer revokes nothing |
 | `AuthorizationCode`, `AccessToken`, `RefreshToken` | gain `Issuer` and `ExtensionData` (strings every store persists byte-exact); `IntrospectedToken` gains `Issuer` |
 | codes and refresh tokens written before the upgrade | carry no issuer: refused with `invalid_grant` unless your resolver returns an empty issuer — fail closed |
@@ -673,7 +676,7 @@ resolved to (RFC 9207 §2), and the RFC 8414 metadata publishes
 | code (query)                                          | `code`, `state`         | `code`, `state`, `iss`                  |
 | implicit (fragment)                                   | token members, `state`  | token members, `state`, `iss`           |
 | redirected error (consent, extension, core checks)    | `error`…, `state`       | `error`…, `state`, `iss`                |
-| `server_error` when the `IssuerResolver` fails        | `error`, `state`        | unchanged (no issuer is known)          |
+| `server_error` when the `IssuerResolver` fails        | `error`, `state`        | unchanged (no issuer is known); since a bare `500`, never redirected — see "the issuer is validated" below |
 | bare 400 answers (client, redirect URI, response mode) | not redirected          | unchanged                               |
 
 To migrate:
@@ -749,7 +752,7 @@ The server now resolves the issuer of a request before it loads its client:
 
 | Endpoint | Before | After |
 | -------- | ------ | ----- |
-| `/authorize` | the `IssuerResolver` ran once the redirect URI was trusted | it runs first; a failure is still answered with a redirected `server_error` without `iss` once the redirect URI is trusted |
+| `/authorize` | the `IssuerResolver` ran once the redirect URI was trusted | it runs first; a failure is still answered with a redirected `server_error` without `iss` once the redirect URI is trusted — since a bare `500`, never redirected, no client loaded: see "the issuer is validated" below |
 | `/token` | client authentication and `grant_type` checks before the resolver | the resolver first: when it fails, `server_error` wins over every other error |
 | `/revoke`, `/introspect` | no `IssuerResolver` call | the resolver runs before client authentication; a failure answers `500 server_error` |
 
@@ -789,7 +792,8 @@ To migrate:
    (`openssl rand -hex 32`). It is a secret like a session key: keep it in
    your secret store, never in code or logs.
 2. Give the same keys to every instance that may serve a callback, and set
-   `Config.TransactionKeys: [][]byte{key}` on every `oidcclient.Client`
+   `Config.TransactionKeys: []oidcclient.Secret{oidcclient.NewSecret(string(key))}`
+   on every `oidcclient.Client`
    (`examples/oidc-client` reads `OIDC_TRANSACTION_KEYS`, hex keys separated
    by commas).
 3. Deploy knowing that the logins in progress at that moment fail once with
@@ -825,11 +829,11 @@ To migrate:
    `code_challenge` now fails: send the matching `code_challenge` (S256) in
    its authorization requests, or stop sending the verifier.
 
-### Toolchain: every module requires Go 1.27.3
+### Toolchain: every module requires Go 1.27.4
 
-Every `go.mod`, and `go.work`, now declares `go 1.27.3`. Since Go 1.21 the
+Every `go.mod`, and `go.work`, now declares `go 1.27.4`. Since Go 1.21 the
 `go` line is a minimum: a module that requires one of ours must declare
-`go 1.27.3` or later, and building it needs a go1.27.3 or later toolchain.
+`go 1.27.4` or later, and building it needs a go1.27.4 or later toolchain.
 The modules used to declare `go 1.26.0` or `go 1.26.5`, and the toolchain CI
 tested with (go1.26.5) carries standard-library advisories reachable from
 the library's own call paths: HTTP/2 server crashes and request smuggling in
@@ -837,14 +841,17 @@ the library's own call paths: HTTP/2 server crashes and request smuggling in
 them are fixed in go1.27.2. go1.27.2 itself still lacks the distrust of
 compromised intermediate certificates in `crypto/x509` (GO-2026-6809,
 CVE-2026-111943), reachable from every TLS client path of the library
-(`outbound`, the remote JWK Set of `jwtsec`); it is fixed in go1.27.3, on
-which `govulncheck` reports none.
+(`outbound`, the remote JWK Set of `jwtsec`); it is fixed in go1.27.3.
+go1.27.3 still carries an HTTP/1 server crash, the `MaxBytesReader` header
+race in `net/http` (GO-2026-6859), reachable from the OAuth2 endpoints, the
+OpenID Connect client callback and the SAML ACS; it is fixed in go1.27.4,
+on which `govulncheck` reports none.
 
 |                                            | Before                    | After                                                      |
 | ------------------------------------------ | ------------------------- | ---------------------------------------------------------- |
-| `go` line of every module and of `go.work` | `go 1.26.0` / `go 1.26.5` | `go 1.27.3`                                                |
-| Toolchain that builds a consumer           | go1.26.0 or later         | go1.27.3 or later (switched to under `GOTOOLCHAIN=auto`)   |
-| Toolchain CI tests and releases with       | go1.26.5                  | go1.27.3, read from `go.work`                              |
+| `go` line of every module and of `go.work` | `go 1.26.0` / `go 1.26.5` | `go 1.27.4`                                                |
+| Toolchain that builds a consumer           | go1.26.0 or later         | go1.27.4 or later (switched to under `GOTOOLCHAIN=auto`)   |
+| Toolchain CI tests and releases with       | go1.26.5                  | go1.27.4, read from `go.work`                              |
 
 Behaviour the Go 1.27 floor brings to every consumer (Go 1.27 release
 notes):
@@ -861,13 +868,13 @@ notes):
 
 To migrate:
 
-1. Set your module's `go` line to `1.27.3` or later: `go get` of one of our
-   modules does it, or run `go mod edit -go=1.27.3`.
-2. With `GOTOOLCHAIN=auto` (the default) the go command downloads go1.27.3
+1. Set your module's `go` line to `1.27.4` or later: `go get` of one of our
+   modules does it, or run `go mod edit -go=1.27.4`.
+2. With `GOTOOLCHAIN=auto` (the default) the go command downloads go1.27.4
    from the module proxy, verified by the checksum database. Where
    `GOTOOLCHAIN=local` (some Linux distributions, hermetic CI), install
-   go1.27.3 or later first: an older toolchain stops with
-   `go.mod requires go >= 1.27.3`.
+   go1.27.4 or later first: an older toolchain stops with
+   `go.mod requires go >= 1.27.4`.
 3. Build and ship with the latest Go patch release: the `go` line is a
    floor, not the toolchain to release with.
 
@@ -915,7 +922,7 @@ like `Config`:
 | `Config` | an error (`json: unsupported type: func…`) | `{"ConnectionID":…,"Issuer":…,"ClientID":…,"ClientSecret":"REDACTED","AuthMethod":…,"RedirectURL":…,"ResponseMode":…,"TransactionKeys":<count>}` |
 | a struct **embedding** `AuthRequest` or `Callback` | its own fields and the embedded ones | the promoted `MarshalJSON`: the embedded value's redacted document alone — the struct's other fields are not written; when another type embedded at the same depth also has a `MarshalJSON`, neither is promoted and the exported fields are written, the secrets excluded |
 | `json.Unmarshal` into `AuthRequest`, `Callback` | every field read | `AuthRequest.Binding` and `Callback`'s `URL`, `Params` and `Binding` are tagged `json:"-"`: never read nor written by a reflective encoding |
-| `Identity`, `Tokens` | tokens and claims | unchanged, deliberately: JSON is how applications persist them |
+| `Identity`, `Tokens` | tokens and claims | claims unchanged; tokens `REDACTED` since they are `oidcclient.Secret` values (see "every secret is an `oidcclient.Secret`" below) |
 | `UserInfo` | its claims | unchanged; `fmt` now prints its subject only |
 | `*Client` | `{}` | unchanged |
 
@@ -931,10 +938,11 @@ To migrate:
    another embedded type with a `MarshalJSON`, as flattened fields without
    the secrets: name the field (`Login oidcclient.AuthRequest`) instead of
    embedding it.
-4. Other reflection-based encoders (`encoding/gob`, `encoding/xml`, YAML)
-   still write the binding secret: do not use them on these types.
-5. Keep logging an `Identity` or `Tokens` as an attribute of its own: nested
-   in another logged value, `slog`'s JSON handler writes their tokens.
+4. Other reflection-based encoders never write the binding secret either:
+   it is an `oidcclient.Secret`, which `encoding/gob` refuses and
+   `encoding/xml` writes empty.
+5. Keep logging an `Identity` as an attribute of its own: nested in another
+   logged value, `slog`'s JSON handler writes its claims (personal data).
 
 ### `oidc/client`: an authorization request never repeats a parameter
 
@@ -1309,8 +1317,8 @@ To migrate:
 
 1. Do not read the presented credentials from the value `Engine.Process`
    returns on failure: it is `security.Anonymous()`. Per-username throttling
-   or lockout belongs in an `Authenticator` wrapper, which sees the
-   credentials before they are checked.
+   or lockout belongs in the `Authenticator` (a `security.AttemptLimiter`),
+   which sees the claimed identity before the credentials are checked.
 2. Make every `Authenticator` (and `bearer.TokenVerifier`) return an
    authenticated value on success, and an error wrapping a security sentinel
    otherwise.
@@ -1737,8 +1745,9 @@ as one duplicated member.
 The provider now compares claim names under a key that ignores case (simple
 and full case mappings: `ſ`, `K`, `İ`, `ı`, `ß`, `ﬁ`…), the diacritics
 lodash's `camelCase` strips from Latin letters (`é`, `æ`…), and every
-character but letters, decimal digits and `#` — punctuation, white space,
-invisible characters and marks (`email.verified`, `auth time`,
+character but letters and decimal digits — punctuation (`#` included, see
+[below](#oidcprovider-claim-names-access-token-audiences-and-plain-oauth-20-grants)),
+white space, invisible characters and marks (`email.verified`, `auth time`,
 `email‐verified` with U+2010, `émail` and `e_mail` are case variants of
 `email_verified`, `auth_time` and `email`) — and drops — dropping is never
 an error (Core §5.3.2, §5.5):
@@ -1793,8 +1802,8 @@ has one meaning at the provider's server:
 | OpenID request | §11 rules | unchanged |
 | plain OAuth 2.0 request approved by another `ConsentFunc` (`Server().AuthorizeHandler`) | OAuth 2.0 semantics | unchanged — never enable `AllowImplicit` on that handler ([below](#oidcprovider-providerauthorizehandler-serves-no-implicit-flow)) |
 
-Only the scope is gated: a plain OAuth 2.0 grant carries no provider context,
-so its refresh tokens still follow `grant.Config.RefreshTokenScope` alone.
+Only the scope is gated: the refresh tokens of a plain OAuth 2.0 grant still
+follow `grant.Config.RefreshTokenScope` alone.
 
 To migrate:
 
@@ -1827,6 +1836,7 @@ separator, and the three hint lists are bounded:
 To migrate: nothing for clients sending ordinary values. A client sending
 more than 2048 bytes in one of these hints sends fewer: they never fail a
 request (OIDC Core §3.1.2.1, §15.1).
+
 ### `oauth2`: request sizes and parameters are bounded
 
 The endpoints parsed requests of any size up to the 10 MB `net/http` form
@@ -2435,3 +2445,915 @@ Google, Keycloak, Okta, Auth0, Amazon Cognito and Apple send none of them.
    `ErrIDTokenAlgorithm`.
 4. **Raising `jose.MaxRSAModulusBits`** in your application has no effect
    on these bounds.
+
+### `jwt`: HMAC tokens carry their `kid`
+
+HMAC signers wrote no `kid` header, so a verifier could not tell which of
+two HMAC keys signed a token (RFC 7515 §4.1.4, RFC 7517 §4.5), and a
+single-key verifier matched the token whatever the key's `KeyID`.
+
+| | Before | After |
+| --- | --- | --- |
+| HS256/384/512 token of a key with `KeyID` | no `kid` header | `"kid": KeyID` |
+| two HMAC verification keys (rotation) | every token refused (`ErrInvalidSignature`) | each token verified by its key |
+| single HMAC verification key whose `KeyID` differs from the signer's | verified | `ErrInvalidSignature`: no key for the token's `kid` |
+| RSA, ECDSA, EdDSA, opaque keys | `kid` written | unchanged |
+
+To migrate:
+
+1. Give each HMAC verification key (`PublicKey.KeyID`) the `KeyID` of the
+   signing key, or sign with a key without `KeyID`.
+
+### `jwt`: small-order and non-canonical Ed25519 keys are refused
+
+`PublicKey.Validate` checked an Ed25519 key's length only: the all-zero key
+or the identity point verified tokens nobody signed, and crypto/ed25519
+decodes encodings RFC 8032 §5.1.3 refuses.
+
+| Ed25519 key | Before | After |
+| --- | --- | --- |
+| public key: a point of order 1, 2, 4 or 8 (all-zero, identity, …) | valid | `ErrInvalidKey`; tokens refused with `ErrInvalidSignature` |
+| public key: y ≥ p, or x = 0 with the sign bit set | valid | `ErrInvalidKey` |
+| private key whose public half is not its seed's (all-zero buffer, spliced keys) | `NewSigner` accepted it; its tokens verified nowhere | `ErrInvalidKey` from `NewSigner`, `PrivateKey.Validate`, `PrivateKey.Public` |
+| a key from `ed25519.GenerateKey`, `ed25519.NewKeyFromSeed` or a JWK Set | valid | valid |
+
+To migrate:
+
+1. Nothing for keys generated by `ed25519.GenerateKey`, a KMS or another
+   JOSE library. A key built from a zeroed or truncated buffer is now
+   refused: load the real key.
+
+### `jwt`: RSASSA-PSS signatures need a salt of the hash size
+
+RFC 7518 §3.5: "The size of the salt value is the same size as the hash
+function output." go-jose verified PS256/384/512 with any salt length.
+
+| | Before | After |
+| --- | --- | --- |
+| PS* token whose salt is not 32 / 48 / 64 bytes | verified | `ErrInvalidSignature` (`Verifier`, `VerifySignature`, `BearerVerifier`, `oidc/provider` hints) |
+| `NewSigner` with a `jose.OpaqueSigner` for PS* signing another salt length | signed | `Sign` fails with `ErrInvalidKey`, no token |
+| PS* tokens of an in-process `*rsa.PrivateKey`, AWS KMS, Google Cloud KMS, Azure Key Vault, Keycloak, Auth0, Nimbus, panva/jose, .NET, PyJWT | verified | verified |
+
+The signers that break use another salt length:
+
+- go-jose's `cryptosigner.Opaque` over an in-process RSA key (or any
+  `crypto.Signer` honouring `rsa.PSSSaltLengthAuto`) outside FIPS 140-3
+  mode — it asks for the maximum salt;
+- HashiCorp Vault Transit with its default `salt_length=auto`;
+- the OpenSSL tools before 3.1 by default (maximum salt);
+- `rsa.SignPSS(rand, key, hash, digest, nil)`;
+- dgrijalva/jwt-go before v3.2.0.
+
+To migrate:
+
+1. Sign PS* with a salt of the hash size: `rsa.PSSSaltLengthEqualsHash`;
+   Vault Transit `salt_length=hash`; OpenSSL `-sigopt
+   rsa_pss_saltlen:digest`. A KMS-backed `crypto.Signer` wrapped in
+   `cryptosigner.Opaque` must honour it — or sign RS256 / ES256 instead.
+2. Tokens of a third-party issuer that signs otherwise are refused: ask the
+   issuer to follow RFC 7518 §3.5, or have it sign RS256.
+
+### `jwt`: `client_id` is a `StandardClaims` field; `BearerVerifier`'s principal is `AccessTokenPrincipal`
+
+A `client_credentials` token's `sub` is its client's ID (RFC 9068 §2.2): the
+resource server saw `sub` only and could not tell it from a user's token with
+the same subject (RFC 9700 §4.15).
+
+| | Before | After |
+| --- | --- | --- |
+| `client_id` claim | ignored by `StandardClaims` | `StandardClaims.ClientID`; a non-string value is `ErrMalformedToken` |
+| `BearerVerifier` principal | unexported, `Subject()` only | `jwtsec.AccessTokenPrincipal`: `Subject()`, `ClientID()`, `SubjectIsClient()` |
+| a claims type embedding `StandardClaims` with its own `json:"client_id"` field | read it | an outer field shadows `StandardClaims.ClientID`; a field at the same depth (another embedded struct) makes both decoders drop both |
+
+To migrate:
+
+1. Remove your own `client_id` field from types embedding
+   `StandardClaims` and read `StandardClaims.ClientID`.
+2. On a resource server, refuse resource-owner data unless the principal
+   is an `AccessTokenPrincipal` whose subject is not its client — with a
+   checked type assertion, since another authenticator or the anonymous
+   fallback gives another principal:
+
+   ```go
+   p, ok := auth.Principal().(jwtsec.AccessTokenPrincipal)
+   if !ok || p.SubjectIsClient() {
+       // not a resource owner's access token: refuse resource-owner data
+   }
+   ```
+
+   Grant client privileges by `ClientID()` and scopes — never by
+   `Subject()`. A token without `client_id` reports false: with an issuer
+   that omits it, the resource server cannot tell the two kinds of tokens
+   apart and relies on disjoint client and user identifiers only.
+3. If clients can choose their ID, keep it out of the user-subject
+   namespace (a prefix, a separate ID space; RFC 9700 §4.15.1).
+
+### `jwt`: JOSE headers are bounded to 4 KiB
+
+A token's header, not its payload, drives the cost of a token nobody
+signed: go-jose decodes it into maps before any check. The header now has
+its own bound, independent of `WithMaxTokenSize`.
+
+| | Before | After |
+| --- | --- | --- |
+| JOSE header that decodes to more than 4096 bytes | parsed (within the token bound) | `ErrMalformedToken`, before decoding |
+| `WithMaxTokenSize(n)` | bounded the whole pre-authentication cost | bounds the token; the header bound applies whatever `n` |
+| headers in common use (`alg`, `kid`, `typ`, `x5t`: a few hundred bytes) | accepted | accepted |
+
+To migrate:
+
+1. Nothing for tokens of common issuers. An issuer whose headers exceed
+   4 KiB — custom header members — must move that data to the claims.
+
+### `saml/sp`: one certificate per signing KeyDescriptor in IdP metadata
+
+`ParseIdentityProviderMetadata` — and so `FetchIdentityProviderMetadata`
+and `MetadataSource` — trusted every `X509Certificate` found anywhere under
+a signing `KeyDescriptor`. An IdP publishing its certificate chain there
+made the issuing CA's key a trusted SAML signing key: whoever held it could
+sign any user in. Each imported certificate is trusted as a signing key by
+itself (no chain is built), so a signing `KeyDescriptor` now holds one
+certificate (SAML V2.0 Metadata Interoperability Profile §2.5.1):
+
+| Signing (or use-less) `KeyDescriptor` | Before | After |
+| --- | --- | --- |
+| one `X509Certificate`, possibly repeated | imported | unchanged |
+| several different certificates (a chain, a CA next to the signing certificate, two certificates of one key), in one `X509Data` or several | each imported as a signing key | refused: `ErrInvalidMetadata` |
+| two `ds:KeyInfo` elements | their certificates imported | refused: `ErrInvalidMetadata` |
+| a `ds:KeyValue` or `dsig11:DEREncodedKeyValue` next to the certificate, of another key (the end entity's key next to its CA's certificate, say) | key value ignored, certificate imported | refused: `ErrInvalidMetadata` |
+| the same, of the certificate's own key (RSA, or DER-encoded of any type) | imported | unchanged |
+| an EC, DSA or unparsable `ds:KeyValue` next to a certificate | key value ignored, certificate imported | refused: `ErrInvalidMetadata` (cannot be compared) |
+| `KeyName`, `X509SubjectName`, `X509IssuerSerial`, `X509SKI`, `X509Digest` hints | not used | unchanged: neither verified nor used |
+| a certificate outside `ds:KeyInfo/ds:X509Data/ds:X509Certificate` (in `EncryptionMethod` content, under another element or namespace) | imported | ignored (never trusted) |
+| `use="encryption"` descriptors | ignored | unchanged (never read, whatever they carry) |
+| one key per `KeyDescriptor`, several descriptors (rollover) | imported | unchanged |
+
+To migrate:
+
+1. Re-import every administrator-provided metadata document once: an
+   `ErrInvalidMetadata` saying "a KeyDescriptor carries several
+   certificates" names the problem.
+2. Edit such a document to keep, in that `KeyDescriptor`, **only the
+   certificate the IdP signs with**. Delete the CA and intermediate
+   certificates. Do **not** move them to `KeyDescriptor`s of their own:
+   every listed certificate is trusted as a signing key, so that would
+   re-open the flaw. A second signing key (a rollover) gets its own
+   `KeyDescriptor`. A self-signed IdP certificate marked `CA:TRUE` is the
+   signing certificate: keep it. A `ds:KeyValue` refused as "not the key
+   of its certificate" goes too: keep the signing certificate alone.
+3. An IdP that *publishes* its chain at its metadata URL can no longer be
+   followed through `FetchIdentityProviderMetadata` or `MetadataSource`:
+   each refresh fails (watch the errors of the `samlsp.FetchMetadata` span,
+   class `invalid_metadata`), the last good document is served for at most
+   `MaxStale`, then logins fail with `ErrMetadataExpired`. Import an edited
+   copy with `ParseIdentityProviderMetadata` and follow the IdP's key
+   rollovers by hand, or have the IdP publish its signing certificate
+   alone.
+
+### `saml/sp`: blank NameIDs and sub-second `TransactionTTL`s are refused
+
+A NameID made only of white space (`" "`, a tab, a no-break space…) or of
+invisible characters (a zero-width space, a byte order mark, a soft hyphen —
+Unicode control and format characters) was accepted, while an empty one was
+refused; a misbehaving IdP could thereby collapse users onto one account. A
+`TransactionTTL` with a sub-second part passed `New`, then every
+`BeginLogin` failed, the stores keeping expiries to the second.
+
+| | Before | After |
+| --- | --- | --- |
+| NameID `""` | `ErrInvalidAssertion` | unchanged |
+| NameID made only of white space or invisible characters | accepted, as is | `ErrInvalidAssertion` |
+| NameID with visible characters and surrounding white space (`" alice "`) | accepted, untrimmed | unchanged |
+| `Config.TransactionTTL` such as `1500 * time.Millisecond` | `New` succeeds, every `BeginLogin` fails (`ErrInvalidStoreRecord`) | `New` fails with `ErrInvalidConfig` |
+
+To migrate:
+
+1. Give `TransactionTTL` in whole seconds.
+2. If logins of some users now fail with `ErrInvalidAssertion` ("missing or
+   empty NameID"), fix the IdP's NameID source for them: those users shared
+   one identity before.
+
+### `saml/sp/storage/memory`: expired records are swept
+
+The in-memory SAML store kept every transaction and replay mark for the
+process lifetime. It now deletes the expired ones every 64 writes, judging
+expiry on its own clock: `time.Now` unless `memory.WithClock` says
+otherwise. `memory.New()` keeps compiling (`New(opts ...Option)`).
+
+| | Before | After |
+| --- | --- | --- |
+| a transaction or replay mark past its expiry | kept | deleted at a later sweep: a lookup answers `ErrTransactionNotFound` instead of the record (which the SP refused as expired anyway) |
+| a ServiceProvider whose `Config.Now` is not `time.Now` (tests with a fixed clock) | no effect on the store | records the store's clock sees as expired are swept |
+
+To migrate:
+
+1. Nothing for an application whose SP clock is `time.Now`.
+2. Where `Config.Now` is another clock — typically a test clock fixed in
+   the past — build the store with the same clock:
+   `memory.New(memory.WithClock(cfg.Now))`. Otherwise a test that makes
+   more than 64 writes to one store can lose its live logins.
+
+### `oidc/provider`: claim names, access-token audiences and plain OAuth 2.0 grants
+
+Three changes, all on by default.
+
+**Language-tagged claim names (OpenID Connect Core §5.2).** A claim name is
+language-tagged only when a claim name and a well-formed BCP 47 language
+tag (RFC 5646 §2.1) surround its first `#`; any other `#` is an ordinary
+character. Claim names are compared ignoring `#` like any other
+punctuation, as lodash's and change-case's camelCase split words on it
+(`email#verified` and `email_verified#` both read as `emailVerified`).
+Before, a name holding `#` counted as a tagged variant of the name before
+it, so the `ClaimsSource` could get a name released that a camelCase
+relying party reads as another claim — `email_verified#: false` next to the
+genuine `email_verified: true`, `email#verified: true` alone,
+`phone_number#verified`, `email#verified-fr`:
+
+| Name | Before | After |
+| --- | --- | --- |
+| `name#fr`, `family_name#ja-Kana-JP` (tagged variant of a requested or scope claim) | released | unchanged |
+| `email_verified#`, `name#`, `foo#1`, `foo#fr-` (no well-formed tag after `#`) | a tagged variant of `email_verified`, `name`, `foo` | a name of its own: released only when requested under that exact name, and never when it reads as a known or protocol claim (`email_verified#`, `name#`) |
+| `email#verified`, `phone_number#verified`, `email#verified-fr`, `s#ub-fr` (a tag that continues the claim's name) | released with `email`, `phone_number`, `s` | never released, never shown to the `Interaction` |
+| `sub#x`, `Email#x` (the part before `#` is a protocol claim or another spelling of a known one) | never released | unchanged |
+| `https://example.com/claims#user_roles` (URI name, RFC 7519 §4.2) | released when requested | unchanged |
+| `#fr`, `#sub` (no claim name before `#`) | tagged variants of the empty name | names of their own; `#sub` reads as `sub` and is never released |
+| a claim value holding the members `a` and `a#` | released | dropped, as other member names that are case variants of each other |
+| `Config.ClaimsSupported` entry `name#`, `sub#x`, `#sub`, `email#verified`, `email#verified-fr`, `foo#bar` next to `foo_bar` | accepted | `New` fails |
+| `Decision.Claims` entry `phone_number` | also released `phone_number#x#y` | releases tagged variants only (`phone_number#fr-CA`) |
+
+**Access-token audiences (RFC 8725 §2.8, §3.11, §3.12).** A code exchange
+or refresh answered `server_error` when the access-token audience was the
+requesting client's ID, and only when an ID Token was issued. It now does
+at every code exchange and refresh — OpenID or plain OAuth 2.0 — also when
+the audience is the ID of a client registered at the token's issuer that
+declares the `authorization_code` grant: such a client receives ID Tokens
+whose `aud` is its client ID, and could take a JWT access token for one. A
+client that cannot receive ID Tokens there — a resource server registered
+for introspection only, a `client_credentials` client — may be the
+audience. `ClientStore.LoadClient` is now also called with the access-token
+audience at every exchange.
+
+**Account checks of plain OAuth 2.0 grants.** A plain OAuth 2.0 grant (no
+`openid`) approved through `Provider.AuthorizeHandler` records a minimal
+grant context, and at every code exchange and refresh of it the provider
+asks the `ClaimsSource` whether the end-user is still valid —
+`ClaimsQuery{Target: ClaimsForIDToken}` naming no claim: `ErrUnknownSubject`
+answers `invalid_grant`, any other error `server_error`. Plain grants
+another `ConsentFunc` approved (`Server().AuthorizeHandler`), the
+`password` grant and `client_credentials` are not checked.
+
+To migrate:
+
+1. Rename the application claims whose names hold a `#` that is no
+   language-tag delimiter and read as a known claim, or tag them with a
+   real BCP 47 language tag; remove the `Config.ClaimsSupported` entries
+   `New` now refuses (it names the reason).
+2. Keep every access-token audience (`IssuerResolver`) apart from the IDs
+   of the clients that run the authorization code flow at that issuer.
+3. Make `ClientStore.LoadClient` answer an unknown ID — the access-token
+   audience, typically a URI — with `(nil, nil)` or an `invalid_client`
+   error, without I/O beyond the store: any other error now fails the
+   exchange.
+4. Make the `ClaimsSource` know the end-users of the plain OAuth 2.0
+   requests your `Interaction` approves, and answer a query naming no
+   claim cheaply.
+5. Upgrade every instance before relying on it: an instance of the previous
+   version answers `invalid_grant` to a plain grant a new one recorded (it
+   refuses an unknown grant-context member). During a rolling deployment
+   the end-user authorizes again; after a rollback, the refresh tokens of
+   the plain grants issued since the upgrade stop working.
+
+### `session`: a session without a subject never reaches the `PrincipalLoader`; typed-nil principals are refused
+
+`session.Authenticator` handed every decoded session to the
+`PrincipalLoader` and checked its principal with `== nil`. A loader
+returning a typed nil — `return users[sub], roles, nil` over a map of
+pointers, for a user deleted since sign-in — authenticated the request
+as a principal that panics on its first use. The `PrincipalLoader`
+contract also asked loaders to refuse a session without subject; a loader
+that mapped it to a guest principal authenticated it.
+
+| | Before | After |
+| --- | --- | --- |
+| Loader returns a typed nil principal | authenticated (then a panic) | refused, `ErrInvalidCredentials` (401) |
+| Session without a `"sub"` string — `Login(ctx, c, nil)` —, with `"sub": ""` or a non-string `"sub"` | passed to the loader | refused before the loader, `ErrInvalidCredentials` |
+
+To migrate:
+
+1. Keep the subject under `"sub"` — `Manager.Login` writes it from the
+   principal: sessions whose subject lives under another key, or whose
+   subject is empty, no longer authenticate.
+2. Keep subject-less sessions (a sign-in form's) on a `Manager` no
+   `Extractor` reads, as `VerifyCSRF`'s documentation shows.
+
+### core and adapters: typed-nil dependencies panic at construction
+
+The constructors compared their dependencies with `nil`, so a typed nil —
+an interface holding a nil pointer, the classic `var m *MyManager; return
+m` — was accepted and panicked on the first request (on gRPC, it ended
+the process). A typed nil now counts as nil wherever a constructor checks
+a dependency, as it already did in the request path. A typed-nil
+`ErrorMapper` given to `WithErrorMapper` (or `httpsec.AuthorizeWith`)
+counts as none: the default mapper answers.
+
+| | Before | After |
+| --- | --- | --- |
+| `security.NewEngine`, `NewManager`, the three `AccessDecisionManager` constructors, `voter.And`/`Or`/`Not` with a typed-nil dependency | panic on the first request | panic at construction |
+| `httpsec.Middleware`, `Authorize`, `grpcsec` and `connectrpcsec` interceptors with a typed-nil `Engine` or `AccessDecisionManager` | panic on the first request | panic at construction |
+| `basic.NewAuthenticator`, `bearer.NewAuthenticator` (`bearer.VerifierFunc(nil)` included), `session.NewAuthenticator` with a typed-nil dependency | panic on the first request | panic at construction |
+| `session.NewExtractor(nil)` | panic on the first request | panic at construction |
+| `WithErrorMapper` with a typed-nil mapper | panic on the first refusal | the default mapper |
+
+To migrate: build every component with non-nil dependencies; a panic at
+start-up names the constructor and the dependency.
+
+### `bearer`: the Authorization field follows the RFC 6750 syntax
+
+The Bearer extractor took everything after `Bearer ` as the token: extra
+spaces, a second word, a comma and a second credential, quotes,
+non-ASCII and 64 KiB values reached the `TokenVerifier`, and were answered
+401 `invalid_token` instead of 400 `invalid_request`; `Bearer` alone,
+`Bearer ` and `Bearer<TAB>token` counted as no credential at all (an
+anonymous request). It now follows RFC 6750 §2.1 to the letter:
+`credentials = "Bearer" 1*SP b64token`.
+
+| Authorization field | Before | After |
+| --- | --- | --- |
+| `Bearer  abc` (several spaces) | token `" abc"` | token `abc` |
+| `Bearer`, `Bearer `, `Bearer<TAB>abc` | no credential (anonymous) | `ErrInvalidRequest` — 400 `invalid_request` |
+| `Bearer abc def`, `Bearer abc, Basic …`, a character outside the b64token alphabet, `=` before the end, a trailing space | passed to the verifier | `ErrInvalidRequest` — 400 `invalid_request` |
+| A token over 16 KiB | passed to the verifier | `ErrInvalidCredentials` — 401 `invalid_token` |
+| `httpsec.ExtractAuthorizationValue("Bearer", "Bearer  abc")` | `(" abc", true)` | `("abc", true)` |
+| `httpsec.ExtractAuthorizationValue("Bearer", "Bearer")` | `("", false)` | `("", true)` — the scheme alone |
+| `httpsec.ExtractAuthorizationValue("Bearer", "Bearer<TAB>abc")` | `("", false)` — another scheme | `("", true)` — a malformed credential of this scheme |
+
+To migrate:
+
+1. Clients send `Bearer <token>`: a conforming client is not affected.
+2. Tokens longer than 16 KiB (`bearer.DefaultMaxTokenLength`, the bound
+   `jwtsec.DefaultMaxTokenSize` gives JWTs): raise both together —
+   `bearer.NewExtractor(bearer.WithMaxTokenLength(n))` and
+   `jwtsec.WithMaxTokenSize(n)`.
+3. Application extractors calling `httpsec.ExtractAuthorizationValue`
+   refuse an empty value when the result is `ok`: the scheme stood alone
+   or was followed by a tab.
+
+### `outbound`: canonical ports for `CheckURL`, ISATAP refused, dial errors without addresses
+
+`Policy.CheckURL` received the port as written: `http://h:022/` passed the
+range check as 22 while the hook, comparing strings, saw `"022"`, so a
+port deny-list was bypassed with leading zeros. ISATAP addresses (RFC 5214
+§6.1), which an ISATAP router tunnels to the IPv4 address they embed,
+were judged as ordinary global IPv6. Dial errors named the resolved
+address and the resolver.
+
+| | Before | After |
+| --- | --- | --- |
+| Port seen by `CheckURL` for `:022`, `:0443` (https), `:80` (http) | `022`, `0443`, `80` | `22`, none, none |
+| An address with an ISATAP interface identifier (`…:0:5efe:a.b.c.d`, `…:200:5efe:a.b.c.d`) | allowed (global IPv6) | refused, unless an `AllowedPrefixes` entry exempts its IPv6 prefix |
+| Dial errors (refused connection, timeout, resolver failure) | name the resolved address and port, or the resolver | keep their cause, name neither |
+
+To migrate:
+
+1. In `CheckURL`, expect no port for the scheme's default and compare
+   ports as numbers — or move the port policy to `CheckAddr`, which sees
+   the numeric port dialed.
+2. A destination reached through ISATAP needs an `AllowedPrefixes` entry
+   for its IPv6 prefix.
+3. Code that parsed the address out of a dial error reads it from its own
+   resolution instead.
+
+### `password`: canonical argon2id encodings, current bcrypt versions
+
+The argon2id parser accepted several encodings of one hash: parameters in
+any order, decimal values with leading zeros (`m=0064`), CR and LF inside
+the base64 values (which `encoding/base64` skips) and non-zero trailing
+bits. The bcrypt hasher accepted any `$2…$` prefix: `$2x$`, the marker
+crypt_blowfish gives the hashes of its sign-extension bug (x/crypto
+verified them as `$2a$`, wrongly for 8-bit passwords), and `$2$`, the
+format before `$2a$`. An argon2id hash now verifies in its canonical
+encoding only (C2SP phc-strings), and a bcrypt hash with the versions
+`$2a$`, `$2b$` and `$2y$` only — x/crypto still ignores what follows its
+60th character (the space padding of a fixed-width column, say) and the
+unused bits of its salt's last character.
+
+| Stored hash | Before | After |
+| --- | --- | --- |
+| argon2id `m=…,t=…,p=…`, canonical | verifies | verifies |
+| argon2id parameters in another order, leading zeros, CR/LF or other characters in the base64, non-zero trailing bits | verifies | `ErrMalformedHash`, `NeedsRehash` true |
+| bcrypt `$2a$`, `$2b$`, `$2y$` | verifies | verifies |
+| bcrypt `$2x$`, `$2$` | verifies (as `$2a$`) | `ErrUnsupportedAlgorithm`, `NeedsRehash` true |
+
+This library and every mainstream encoder (the argon2 reference, libsodium,
+PHP, passlib) write canonical hashes: only imported or hand-made hashes are
+affected. To migrate:
+
+1. Find the affected hashes: `NeedsRehash` is true for them, and `Verify`
+   answers the errors above.
+2. argon2id: re-encode them canonically — the parameters, salt and tag are
+   unchanged — before upgrading: parameters in the order `m,t,p`, decimals
+   without leading zeros, base64 without line breaks.
+3. bcrypt `$2x$` and `$2$`: the hash cannot be converted; reset the
+   password of these accounts (a `$2x$` hash of a password with 8-bit
+   characters did not verify correctly anyway).
+
+### `session`: CSRF tokens are masked per rendering
+
+`CSRFToken(s)` returned the session's secret as is, the same string in
+every response of the session: a page compressing its responses and
+reflecting attacker input next to it let a compression side channel
+(BREACH) recover it. It now returns the secret masked anew on every call —
+`base64url(mask ‖ mask ⊕ secret)` with a fresh random mask —, and
+`VerifyCSRF` unmasks the presented token before its constant-time
+comparison.
+
+| | Before | After |
+| --- | --- | --- |
+| `CSRFToken(s)` | `s.CSRFToken`, constant | a masked token, different on every call (twice the secret's length, base64url) |
+| `VerifyCSRF(s, CSRFToken(s))` | true | true, for every token rendered for the session |
+| `VerifyCSRF(s, s.CSRFToken)` (the raw field) | true | false |
+
+To migrate: render `session.CSRFToken(s)` — templates rendering the
+`Session.CSRFToken` field now get every state-changing request refused —,
+and compare tokens with `VerifyCSRF` only, never with `==`.
+
+### core: `AnonymousPrincipal` is a function, `DefaultClock` is removed
+
+`security.AnonymousPrincipal` and `security.DefaultClock` were exported
+variables: any package — a test override that leaked, a dependency — could
+replace them for the whole process, changing what every anonymous
+authentication reports, or freezing the clock `jwtsec` checks token expiry
+with.
+
+| Before | After |
+| --- | --- |
+| `security.AnonymousPrincipal` (variable) | `security.AnonymousPrincipal()` (function, one immutable value) |
+| `security.DefaultClock` (variable, `SystemClock{}`) | removed: use `security.SystemClock{}`, the default of every component taking a `Clock` |
+
+To migrate:
+
+1. Replace `security.AnonymousPrincipal` with `security.AnonymousPrincipal()`.
+2. Replace `security.DefaultClock` with `security.SystemClock{}`; in
+   tests, inject a clock through the component's option (`jwtsec.WithClock`,
+   `session.WithClock`, `throttle.Config.Clock`…) instead of overriding a
+   global.
+
+### `grpcsec`: the panics of the security pipeline are recovered
+
+grpc-go recovers no panic, and neither did `grpcsec`: one panic in an
+extractor, an authenticator, a user loader, a decision manager or a voter —
+a typed-nil dereference, say — ended the server on one unauthenticated
+RPC. The authentication and authorization interceptors now recover these
+panics and answer the RPC as an internal error. A recovery interceptor
+chained *outside* `grpcsec` (go-grpc-middleware's `recovery`, a Sentry
+reporter) therefore no longer sees them; the handler's own panics still
+reach it.
+
+| | Before | After |
+| --- | --- | --- |
+| Panic in the security pipeline | the process ends, or an outer recovery interceptor handles it | `codes.Internal` ("internal error"); span status Error, `error.type=_OTHER`, a `panic recovered` event — never the value |
+| Seeing the panic value | an outer recovery interceptor | `grpcsec.WithPanicHandler(func(ctx, recovered any))` on the authentication and authorization interceptors |
+| Panic in the RPC handler | unchanged | unchanged: not recovered by `grpcsec` |
+
+To migrate: pass the reporting of your recovery interceptor to
+`grpcsec.WithPanicHandler` — log the value and a stack
+(`runtime/debug.Stack()`) there, keeping in mind that the value may hold a
+credential the panicking code had at hand.
+
+### `oauth2`: http redirect URIs are loopback IP literals under the BCP and 2.1 profiles; `ValidateRedirectURI` takes the profile
+
+RFC 9700 §2.6: "authorization servers MUST NOT allow redirection URIs that
+use the http scheme except for native clients that use loopback interface
+redirection as described in Section 7.3 of [RFC8252]" (OAuth 2.1 §1.5 says
+the same). `ValidateRedirectURI` applied the same rules to http and https, so
+the profiles claiming RFC 9700 sent codes, `state` and `iss` over plain http.
+
+| | Before | After |
+|---|---|---|
+| `ValidateRedirectURI` | `ValidateRedirectURI(uri)` | `ValidateRedirectURI(profile, uri)` |
+| registered `http://app.example/cb`, `http://10.0.0.5/cb`, `http://localhost:1337/cb` under `Profile20BCP` / `Profile21Draft` (or an unknown profile) | code redirected over http | refused by `ValidateRedirectURI`; `/authorize` answers a bare `400` "oauth2: invalid redirect_uri", never redirected |
+| `http://127.0.0.1[:port]/…`, `http://[::1][:port]/…` | accepted, any port at the request | unchanged |
+| `http://127.0.0.2`, `http://127.1`, `http://[::ffff:127.0.0.1]`, `HTTP://127.0.0.1`, `http://127.0.0.1:080` under BCP / 2.1 | accepted | refused: not the RFC 8252 §7.3 literal |
+| any http redirect URI under `Profile20` | accepted | unchanged (RFC 6749 §3.1.2.1: TLS SHOULD) |
+
+To migrate:
+
+1. Replace `oauth2.ValidateRedirectURI(uri)` with
+   `oauth2.ValidateRedirectURI(server.Config().Profile, uri)` — the profile
+   the server runs — wherever you register clients, and run it over the
+   redirect URIs already registered.
+2. Move web clients to https redirect URIs; native apps to
+   `http://127.0.0.1:{port}/…` or `http://[::1]:{port}/…` (the port may vary
+   per request) or a private-use scheme (`com.example.app:/cb`).
+3. For local development, register `http://127.0.0.1:{port}/…` instead of
+   `http://localhost:{port}/…` (the examples and `e2e/oidc` do).
+
+### `oauth2`: the issuer is validated; an `IssuerResolver` failure at `/authorize` is a bare 500
+
+RFC 8414 §2 and RFC 9207 §2 require the issuer to be "a URL that uses the
+https scheme" without query or fragment, and every authorization response —
+errors included — to carry it. The core published whatever the resolver
+returned, and an `IssuerResolver` failure at `/authorize` loaded the client
+without checking its issuer binding and redirected an `iss`-less
+`server_error` to it.
+
+| | Before | After |
+|---|---|---|
+| `StaticIssuer` with `""`, `http://…`, a query, a fragment, user info, an empty or invalid port, a non-canonical form | accepted | `NewServer` fails, wrapping `oauth2.ErrInvalidIssuer` |
+| a custom `IssuerResolver` returning such an issuer | published and sent as `iss` (an empty one dropped `iss`) | the request fails as on a resolver error: bare `500` at `/authorize`, `server_error` at `/token`, `/introspect` and the metadata, `503` at `/revoke`; cause `oauth2.ErrInvalidIssuer` |
+| `http://localhost…` / `http://127.0.0.1…` issuer | accepted | needs `ServerConfig.AllowInsecureLoopbackIssuer` (development only) |
+| `IssuerResolver` error at `/authorize` | client loaded, binding unchecked, `server_error` redirected without `iss` | bare `500` "oauth2: server error", never redirected, no client loaded |
+| `oidcprovider.Config.AllowInsecureLoopbackIssuer` | the provider's checks only | one setting: `oidcprovider.New` sets it on both configurations |
+| `oidcprovider.ErrInvalidIssuer` | its own sentinel | wraps `oauth2.ErrInvalidIssuer` |
+
+To migrate:
+
+1. Make every issuer an https URL with a host, without user info, query or
+   fragment, written as `url.Parse(issuer).String()` writes it — and in the
+   RFC 3986 §6.2.2 normal form (lower-case host, no default port, no dot
+   segment), which the server does not enforce but relying parties
+   comparing `iss` after normalizing the URL need.
+2. For local development over http, set
+   `ServerConfig.AllowInsecureLoopbackIssuer` (or the provider's flag) and
+   use a loopback host.
+3. Match `oauth2.ErrInvalidIssuer` in `OnError`; expect a bare 500 at
+   `/authorize`, not a redirect, when the resolver fails.
+
+### `oauth2`: `/authorize` — a missing `response_type`, the code flow without its grant, the code lifetime, the `#_` fragment, implicit tokens naming their client
+
+| | Before | After |
+|---|---|---|
+| no `response_type` (or an empty one) | `unsupported_response_type` | `invalid_request` (RFC 6749 §4.1.1, §4.1.2.1) |
+| `response_type=code` on a server without the `authorization_code` grant | code minted, never redeemable | `unsupported_response_type`, "the authorization_code grant is not enabled" |
+| `AuthorizeConfig.CodeTTL` over 10 minutes | accepted | `AuthorizeHandler` panics (RFC 6749 §4.1.2) |
+| query-mode response (code, error, 303) | `…&state=xyz` | `…&state=xyz#_` (RFC 9700 §4.1.3) |
+| implicit approval whose `Consent.Subject` is the client's ID | token minted | redirected `server_error`, cause `oauth2.ErrSubjectIsClient`, nothing persisted |
+
+To migrate:
+
+1. Clients parsing the redirect as a URL (RFC 3986) are unaffected by `#_`;
+   one splitting the raw `Location` text would read `state=xyz#_` and fail
+   closed; a single-page app routing on the hash of its redirect page sees
+   a `_` route: route it to the callback, or read the query only.
+2. Lower a `CodeTTL` above 10 minutes; codes are redeemed right after the
+   redirect.
+3. Register the `authorization_code` grant on every server whose
+   `/authorize` must serve the code flow.
+4. Keep client IDs and resource-owner subjects disjoint (RFC 9700 §4.15.1).
+
+### `oauth2`: the RFC 8414 metadata advertises `jwks_uri` on request, `scopes_supported`, and no authorization endpoint without a flow
+
+| | Before | After |
+|---|---|---|
+| `jwks_uri` | always `{issuer}/.well-known/jwks.json`, though `oauth2` serves none | only with `ServerConfig.AdvertiseJWKSURI` (`oidcprovider.New` sets it) |
+| `scopes_supported` | never | `ServerConfig.ScopesSupported` when set (one RFC 6749 §3.3 token per value, no duplicate — `NewServer` refuses others); oidc/provider: its OpenID Connect scopes, then yours |
+| server without the `authorization_code` grant | `authorization_endpoint`, `response_types_supported: ["code"]`, PKCE methods | no `authorization_endpoint`, `response_types_supported: []`, `response_modes_supported: []`, no PKCE methods, `authorization_response_iss_parameter_supported: false` (unless an implicit handler is built: `["token"]`) |
+| no grant at all | `grant_types_supported: null` | `grant_types_supported: []` |
+
+To migrate:
+
+1. A plain `oauth2` deployment serving the JWK Set of its JWT access tokens
+   at `{issuer}/.well-known/jwks.json` (`jwtsec.MarshalJWKS`) sets
+   `ServerConfig.AdvertiseJWKSURI`, or its resource servers, which find the
+   keys through the metadata (RFC 9068 §4), lose them.
+2. List the scopes clients may request in `ServerConfig.ScopesSupported`
+   (optional, RECOMMENDED by RFC 8414 §2).
+
+### `oidc/client`: every secret is an `oidcclient.Secret`
+
+`fmt` prints a value it reaches through an unexported field of another
+value by reflection, without calling any of its methods: an application
+struct holding an `oidcclient.Config`, `AuthRequest`, `Callback`,
+`Identity` or `Tokens` in an unexported field — or a dereferenced
+`*Client` (`fmt.Sprintf("%+v", *client)`) — printed the client secret, the
+transaction keys, the binding secret or the tokens, and so did `slog`'s
+text handler, which prints such a struct with `fmt`. Every secret of the
+package's API is now an `oidcclient.Secret`: `NewSecret(s)` builds one,
+`Reveal()` returns its value, every `fmt` verb, `slog` and `encoding/json`
+show `REDACTED` (`""` when empty), and `fmt` prints an address for a
+`Secret` it reaches through an unexported field, whose value sits behind a
+pointer. `encoding/gob` refuses any value holding a `Secret`, YAML and
+`encoding/xml` write it empty, and a `Secret` does not decode from JSON —
+values persisted with those encoders break, see the table. A reflection
+dumper that follows pointers without calling methods (testify's failure
+diffs) still prints the value.
+
+| Field | Before | After |
+| --- | --- | --- |
+| `Config.ClientSecret` | `string` | `Secret` — `oidcclient.NewSecret(secret)` |
+| `Config.TransactionKeys` | `[][]byte` | `[]Secret` — `oidcclient.NewSecret(string(key))` per key |
+| `AuthRequest.Binding` | `string` | `Secret` — `ar.Binding.Reveal()` to hand it to the user agent |
+| `Callback.Binding` | `string` | `Secret` — `oidcclient.NewSecret(cookie.Value)` |
+| `Tokens.AccessToken`, `RefreshToken`, `IDToken` | `string` | `Secret` — `Reveal()` to call an API or store them |
+| `AuthOptions.IDTokenHint` | `string` | `Secret` — `IDTokenHint: id.Tokens.IDToken` needs no conversion |
+| `json.Marshal` of an `Identity` or `Tokens` | tokens written, for persistence | tokens `"REDACTED"`; `json.Unmarshal` of such a document into an `Identity` fails |
+| `json.Unmarshal` into an `Identity` or `Tokens` of a document written before the upgrade (string tokens) | decoded | fails: `cannot unmarshal string into … oidcclient.Secret` |
+| `encoding/gob` of any value holding an `Identity`, `Tokens`, `Config`, `AuthRequest` or `Callback` — gob-encoded sessions (gorilla/sessions, scs) | encoded, secrets included | fails: `gob: type oidcclient.Secret has no exported fields`; gob data written before the upgrade no longer decodes either |
+| YAML (`go.yaml.in/yaml/v3`) of such a value | tokens written | each `Secret` written `{}`, without error; a string does not decode into a `Secret` |
+| Configuration decoded into an `oidcclient.Config` (YAML, envconfig, mapstructure, viper) | `ClientSecret`, `TransactionKeys` filled | not filled: decode into strings, then `NewSecret` |
+| `fmt` of a `Config`, `AuthRequest`, `Callback`, `Identity`, `Tokens` or `Client` reached through an unexported field, `%+v` of `*client` | secrets printed | secrets printed as an address |
+
+To migrate:
+
+1. Wrap the configured secrets: `ClientSecret: oidcclient.NewSecret(secret)`
+   and `TransactionKeys: []oidcclient.Secret{oidcclient.NewSecret(string(key))}`.
+   A public client leaves `ClientSecret` zero (`oidcclient.Secret{}`).
+2. With `Begin`/`Complete` instead of the net/http helpers, put
+   `ar.Binding.Reveal()` in the user agent's cookie and pass
+   `oidcclient.NewSecret(cookie.Value)` as `Callback.Binding`.
+3. Read the tokens with `Reveal()` where they are used (`Authorization:
+   Bearer`, a refresh request) and pass `id.Tokens.IDToken` as
+   `AuthOptions.IDTokenHint` unchanged.
+4. An application persisting an `Identity` or its `Tokens` — in a session
+   (gob, JSON), a database, a cache — stores the identifiers and the
+   revealed tokens in a struct of its own, of strings, in storage fit for
+   credentials:
+
+   ```go
+   type storedLogin struct {
+   	ConnectionID, Issuer, Subject string
+   	AccessToken, RefreshToken, IDToken string
+   	Expiry time.Time
+   }
+
+   s := storedLogin{
+   	ConnectionID: id.ConnectionID, Issuer: id.Issuer, Subject: id.Subject,
+   	AccessToken: id.Tokens.AccessToken.Reveal(), RefreshToken: id.Tokens.RefreshToken.Reveal(),
+   	IDToken: id.Tokens.IDToken.Reveal(), Expiry: id.Tokens.Expiry,
+   }
+   ```
+
+   Read back, wrap the tokens again with `oidcclient.NewSecret` where an
+   `oidcclient` API takes them (`AuthOptions.IDTokenHint`).
+5. Expect the sessions that hold an `Identity` or `Tokens`, written before
+   the upgrade, to fail to decode at deploy: drop them, and their users
+   sign in again.
+6. Decode configuration (YAML, environment) into strings and build the
+   `Config` with `NewSecret`.
+7. Compare two `Secret`s with `crypto/subtle.ConstantTimeCompare` on their
+   revealed values, never with `==` (which compares their identity).
+
+### `oidc/client`: `InsecureCookies` only with a loopback http redirect URI
+
+`Config.InsecureCookies` sets the binding cookie without the `__Host-`
+prefix and the `Secure` attribute, for local development over plain http.
+It was accepted with an https `RedirectURL` too, where it removes the
+protection of the cookie against a sibling subdomain or a network attacker
+planting one (login CSRF, RFC 9700 §4.7; rfc6265bis §4.1.3.2).
+
+| `InsecureCookies: true` with | Before | After |
+| --- | --- | --- |
+| an http `RedirectURL` (loopback host: `localhost`, `127.0.0.1`, `[::1]`) | accepted | unchanged |
+| an https `RedirectURL`, loopback host included | accepted; plain `oidc-…` cookie without `Secure` | `New` fails with `ErrInvalidConfig` |
+| `ResponseMode: form_post` | `ErrInvalidConfig` | unchanged |
+
+To migrate:
+
+1. Set `InsecureCookies` only where the application is served over plain
+   http on the loopback interface (`examples/oidc-client` sets it when
+   `BASE_URL` is http).
+2. Over https — including `https://localhost` — drop it: the `__Host-`
+   cookie works on any https origin.
+
+### `oidc/client`: ID Tokens are expected in RS256 unless `Config.Algorithms` says otherwise
+
+OpenID Connect Core §3.1.3.7 step 7: "The alg value SHOULD be the default
+of RS256 or the algorithm sent by the Client in the
+id_token_signed_response_alg parameter during Registration". An empty
+`Config.Algorithms` used to accept every asymmetric algorithm the provider
+listed; it now means RS256, which every provider supports (Discovery §3).
+
+| Provider signing ID Tokens with | `Config.Algorithms` | Before | After |
+| --- | --- | --- | --- |
+| RS256 | empty | logins succeed | unchanged |
+| ES256, PS256, EdDSA, RS384… | empty | logins succeed | every login fails with `ErrIDTokenAlgorithm` (`New` fails with `ErrInvalidMetadata` when the provider does not list RS256) |
+| any | the algorithm(s) listed | only those | unchanged |
+
+To migrate:
+
+1. Find the algorithm each provider signs your client's ID Tokens with —
+   the `id_token_signed_response_alg` of its registration, or the `alg` of
+   an ID Token it issued.
+2. For any algorithm but RS256, set `Config.Algorithms` to it, for example
+   `[]oidcclient.Algorithm{oidcclient.ES256}`. List two only while the
+   provider moves from one to the other.
+
+### `oidc/client`: the RFC 9207 `iss` policy and `Config.RequireIssParameter`
+
+RFC 9207 §2.4: "Clients SHOULD discard authorization responses with the iss
+parameter from authorization servers that do not indicate their support for
+the parameter", and they "MUST reject authorization responses without the
+iss parameter from authorization servers that do support the parameter
+according to the client's configuration". The client accepted a matching
+`iss` from a provider that did not advertise
+`authorization_response_iss_parameter_supported`, and had no configuration
+saying that a provider sends `iss`.
+
+| Authorization response | Provider advertises RFC 9207 | `RequireIssParameter` | Before | After |
+| --- | --- | --- | --- | --- |
+| `iss` = issuer | yes | — | accepted | unchanged |
+| `iss` = issuer | no | false (default) | accepted | `ErrIssuerParameter` |
+| `iss` = issuer | no | true | — | accepted |
+| no `iss` | yes | — | `ErrIssuerParameter` | unchanged |
+| no `iss` | no | false (default) | accepted | unchanged |
+| no `iss` | no | true | — | `ErrIssuerParameter` |
+| `iss` ≠ issuer | any | any | `ErrIssuerParameter` | unchanged |
+
+To migrate:
+
+1. Nothing for a provider that advertises RFC 9207, or that sends no `iss`.
+2. Symptom: every login of a connection fails with `ErrIssuerParameter`
+   and the text "iss from a provider that does not advertise
+   authorization_response_iss_parameter_supported": the provider sends
+   `iss` without advertising it. Set `RequireIssParameter: true` on that
+   connection.
+3. An application whose tenants configure providers sets
+   `RequireIssParameter: true` on every tenant connection — its own
+   setting, never one the tenant chooses — to close the mix-up residual of
+   RFC 9700 §4.4.2.2; it then works only with providers that send `iss`.
+
+### `oidc/client/storage/memory`: bounded by default
+
+Login starts are unauthenticated, and `memory.New()` kept every pending
+login until it expired: a flood of starts grew the store until the process
+ran out of memory, unless the application passed `memory.WithCapacity`. A
+store built without it now keeps at most `memory.DefaultCapacity`
+transactions.
+
+| `memory.New(…)` | Before | After |
+| --- | --- | --- |
+| without `WithCapacity` | unbounded | at most `DefaultCapacity` (10 000) live transactions; the next `Save` fails with `memory.ErrFull` after dropping the expired ones |
+| `WithCapacity(n)` | at most `n` | unchanged |
+
+To migrate:
+
+1. Nothing below 10 000 pending logins — about 16 login starts a second
+   over the default 10-minute `TransactionTTL`.
+2. Above, pass `memory.WithCapacity(n)` sized from the login rate and the
+   TTL (about 0.5 KB per transaction plus its `AppState`), map
+   `memory.ErrFull` to `503 Service Unavailable` (as `examples/oidc-client`
+   does), and rate-limit login starts — or use the SQL or Redis store.
+
+### `oidc/client`: the provider's JWK Set is cached five minutes
+
+A key the provider withdrew — a leaked one — kept verifying ID Tokens until
+the client's cached JWK Set was an hour old. The cache now lives five
+minutes, like the `jwt` module's remote key sets (`DefaultCacheTTL`).
+
+| Event | Before | After |
+| --- | --- | --- |
+| A withdrawn key keeps verifying | up to one hour | up to five minutes |
+| A newly published key is learned without an unknown-`kid` refetch | within one hour | within five minutes |
+| JWK Set requests | one per hour and `Client`, plus unknown-`kid` refetches | one per five minutes and `Client` with logins, plus unknown-`kid` refetches |
+| Cached keys while fetches fail | up to 24 hours | unchanged |
+
+To migrate:
+
+1. Nothing in the application.
+2. A provider with a strict rate limit on its `jwks_uri` sees up to twelve
+   requests an hour per `Client` instead of one.
+
+### `oidc/client`: PS* salts and Ed25519 keys are checked strictly
+
+| ID Token or key | Before | After |
+| --- | --- | --- |
+| PS256/384/512 signature with a salt as long as the hash (RFC 7518 §3.5) | verified | unchanged |
+| PS* signature with another salt length (the maximum, as `crypto/rsa` signs with `PSSSaltLengthAuto`, some older OpenSSL defaults) | verified | `ErrIDTokenSignature` |
+| JWK Set Ed25519 key encoded non-canonically (y ≥ p) or of small order | used (small-order ones already refused by go-jose) | ignored: an ID Token naming it fails with `ErrUnknownSigningKey` |
+
+To migrate:
+
+1. Nothing for providers signing with RS*, ES* or EdDSA, or with PS* and a
+   hash-size salt (key management services do).
+2. A provider whose PS* ID Tokens now fail with `ErrIDTokenSignature` must
+   sign with a salt as long as the hash (RFC 7518 §3.5), or the client use
+   another algorithm it offers (`Config.Algorithms`).
+
+### SQL stores: MySQL tables are InnoDB, checked at boot
+
+`Schema(sqlstore.MySQL)` of `oauth2/store/sql`, `oidc/client/store/sql` and
+`saml/sp/store/sql` named no storage engine: on a server whose default
+engine is MyISAM (`default_storage_engine`), `Migrate` created tables
+without transactions or row locks. The oauth2 store then lost the atomic
+writes its contract promises (I3): a rotation cut short — a context
+cancelled, a lost connection — left the presented refresh token consumed
+without its replacement. MyISAM is not crash safe either: a consumption
+acknowledged before a crash could be lost. The DDL now names
+`ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`, and every SQL store gains
+`CheckDeployment`, which `Migrate` runs once the tables exist.
+
+|                                                     | Before                               | After                                                                 |
+| --------------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------- |
+| MySQL `CREATE TABLE` of the three SQL stores        | the server's default engine and charset | `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`                            |
+| `Migrate` on MySQL with a MyISAM (or missing) table | succeeds                             | fails with `ErrDeploymentRequirement`, naming the table               |
+| `oauth2/store/sql` `Migrate` with legacy `VARCHAR` key columns | succeeds                  | fails with `ErrDeploymentRequirement`, naming each column             |
+| `oauth2/store/sql` `Migrate` on a non-strict `sql_mode` | succeeds (over-long values truncated) | fails with `ErrDeploymentRequirement`                              |
+| `Store.CheckDeployment(ctx)`                        | —                                    | new, on the three SQL stores (no-op on PostgreSQL and SQLite)         |
+| Concurrent `Migrate` on MySQL                       | concurrent `CREATE TABLE IF NOT EXISTS` (could fail with a metadata-lock deadlock, 1213) | one after the other, under the named lock `hyperscale-stack/security/<module>.Migrate` (`GET_LOCK`) |
+| PostgreSQL and SQLite                               | —                                    | unchanged                                                             |
+
+`Migrate` still never alters a table. To migrate (MySQL and MariaDB only):
+
+1. **Find the tables to convert**:
+
+   ```sql
+   SELECT TABLE_NAME, ENGINE, TABLE_COLLATION FROM information_schema.TABLES
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (
+     'oauth2_auth_codes', 'oauth2_access_tokens', 'oauth2_refresh_tokens', 'oauth2_token_families',
+     'oidc_client_transactions', 'samlsp_transactions', 'samlsp_used_assertions');
+   ```
+
+2. **Convert every table that is not InnoDB** — keep the lines of the
+   tables the query listed:
+
+   ```sql
+   ALTER TABLE oauth2_auth_codes        ENGINE=InnoDB;
+   ALTER TABLE oauth2_access_tokens     ENGINE=InnoDB;
+   ALTER TABLE oauth2_refresh_tokens    ENGINE=InnoDB;
+   ALTER TABLE oauth2_token_families    ENGINE=InnoDB;
+   ALTER TABLE oidc_client_transactions ENGINE=InnoDB;
+   ALTER TABLE samlsp_transactions      ENGINE=InnoDB;
+   ALTER TABLE samlsp_used_assertions   ENGINE=InnoDB;
+   ```
+
+3. **Optionally, convert the oauth2 tables to utf8mb4** when the query
+   listed another character set: subjects, scopes and extension data are
+   UTF-8. The OIDC and SAML tables hold ASCII only. `CONVERT TO` turns a
+   `TEXT` column into `MEDIUMTEXT`, which changes nothing for the store;
+   the binary key columns are left as they are.
+
+   ```sql
+   ALTER TABLE oauth2_auth_codes     CONVERT TO CHARACTER SET utf8mb4;
+   ALTER TABLE oauth2_access_tokens  CONVERT TO CHARACTER SET utf8mb4;
+   ALTER TABLE oauth2_refresh_tokens CONVERT TO CHARACTER SET utf8mb4;
+   ALTER TABLE oauth2_token_families CONVERT TO CHARACTER SET utf8mb4;
+   ```
+
+4. **Plan the window.** Each `ALTER` copies its table under a metadata
+   lock: run it at a quiet time, or with an online schema-change tool.
+5. **Make `sql_mode` strict** for the oauth2 store's connections —
+   `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`, the default of MySQL 8 and
+   MariaDB — in the server's configuration, or in the DSN with
+   `?sql_mode='TRADITIONAL'` (go-sql-driver/mysql): strict, and it keeps
+   `NO_ENGINE_SUBSTITUTION`; a DSN mode replaces the whole session mode. A
+   database still on `VARCHAR` key columns first needs the upgrade of the
+   section "`oauth2/store/sql`: MySQL compares keys byte for byte".
+6. **Check at boot.** `Migrate` now fails, with an error matching the
+   store's `ErrDeploymentRequirement`, until the deployment meets the
+   requirements; it lists every one it finds unmet. When you apply
+   `Schema` with your own migration tool, call `store.CheckDeployment(ctx)`
+   at boot, before serving traffic.
+7. **Concurrent boots.** On MySQL and MariaDB, `Migrate` holds the named
+   lock its package documentation names (`GET_LOCK`, server-wide) while it
+   creates the tables and checks them, and waits for it as long as its
+   context allows: pass a deadline. A migration tool applying `Schema`
+   while instances run `Migrate` should take the same lock. A holder whose
+   client vanished without closing its connection keeps the lock until the
+   server notices (`wait_timeout`, 8 hours by default): find it with
+   `SELECT IS_USED_LOCK('hyperscale-stack/security/oauth2/store/sql.Migrate')`
+   and end it with `KILL <id>`. On a Galera or Percona XtraDB cluster named
+   locks are local to a node (some versions refuse `GET_LOCK`): instances
+   migrating through different nodes are not serialized — run `Migrate`
+   through one node, or apply `Schema` with your own tool.
+
+### `oauth2/store/redis`: `New` refuses Cluster and Ring clients
+
+The store's scripts touch several keys at once — a token, its family, its
+replacement. A Redis Cluster puts them in different hash slots, and a
+client-side `redis.Ring` on different shards: a Cluster client failed every
+script with CROSSSLOT, a Ring client found a token only when it shared its
+family's shard. `New` now refuses both, with an error matching
+`redisstore.ErrDeploymentRequirement`, and `Store.CheckDeployment` checks
+the server (Redis 6.0 or later, `maxmemory-policy noeviction`, no cluster
+mode).
+
+|                                      | Before                         | After                                             |
+| ------------------------------------ | ------------------------------ | ------------------------------------------------- |
+| `New(*redis.ClusterClient)`          | accepted, scripts fail at runtime | error matching `ErrDeploymentRequirement`      |
+| `New(*redis.Ring)`                   | accepted, lookups fail at random | error matching `ErrDeploymentRequirement`       |
+| `New(*redis.Client)` (standalone, Sentinel failover client) | accepted | unchanged                                |
+| `Store.CheckDeployment(ctx)`         | —                              | new: checks the server through `INFO`            |
+
+To migrate:
+
+1. Run the store on a standalone Redis or the primary of a Sentinel
+   deployment (`redis.NewClient`, `redis.NewFailoverClient`).
+2. Call `store.CheckDeployment(ctx)` at boot. A restricted ACL user needs
+   `+info` for it (`INFO` is in the `@dangerous` category); without it the
+   call returns the server's NOPERM error — verify the requirements by hand
+   and skip the call. A `maxmemory-policy` other than `noeviction` is
+   refused: a "revoked" family key evicted within its retention lets the
+   next issuance revive the family.
+
+### `oidc/client`: `TransactionStore.Consume` validates its keys
+
+`Consume` of the memory, SQL and Redis stores now refuses, before any I/O, a
+state hash or binding hash that is not 64 lowercase hex digits, with an
+error matching `oidcclient.ErrInvalidTransaction`, as the
+`TransactionStore` contract states. `Client.Complete` always passes
+canonical keys: nothing changes for it.
+
+To migrate a `TransactionStore` of your own: call
+`oidcclient.ValidateStoreKey` on both keys first in `Consume`, and run
+`storetest.RunConformance`, which now checks it
+(`ConsumeRefusesInvalidKeys`).

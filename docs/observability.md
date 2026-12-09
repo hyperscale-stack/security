@@ -32,8 +32,10 @@ through the OAuth2 error hook described below.
 The OpenID Connect client (`oidc/client`, its stores) and the core's
 `outbound` package open no spans either: every failure is returned to the
 caller as a sentinel error (`errors.Is`) that carries no secret.
-`Config`, `*Client`, `Callback`, `AuthRequest`, `Identity` and `Tokens`
-redact their secrets with every `fmt` verb and in `slog` output, and
+Every credential of `oidc/client` is an `oidcclient.Secret`, which prints,
+logs and encodes as `REDACTED` — an address when `fmt` reaches it through
+an unexported field; a reflection dumper that follows pointers without
+calling methods (testify's failure diffs) prints its value — and
 `Identity` and `UserInfo` log their identifiers only (`LogValue`). Log the error of `Complete` or
 `HandleCallback`.
 
@@ -100,12 +102,19 @@ The hook fires for:
   `temporarily_unavailable` (`revoke: client authentication failed`, which
   also covers an `IssuerResolver` failure there) — one `server_error`
   carrying the store's error;
+- an `IssuerResolver` that failed, or returned an issuer the server cannot
+  publish — a `server_error` whose cause is the resolver's error or
+  `oauth2.ErrInvalidIssuer` (with the reason, never the value): `/authorize`
+  answers a bare 500 before loading any client, the other endpoints as
+  listed above;
 - at `/authorize`, an unsupported `response_mode` (`invalid_request`, answered
-  with a bare 400), a failing `IssuerResolver`, a failing `ConsentFunc`
+  with a bare 400), a failing `ConsentFunc`
   (`consent handler failed`, its error as cause), a `Consent.Refusal` (as
   returned), an approval without a valid subject, and every error of an
   `oauth2.Extension` hook — a protocol code as returned, anything else as a
-  `server_error` (`authorization extension failed`) carrying it. An error
+  `server_error` (`authorization extension failed`) carrying it, and an
+  implicit approval naming the client as resource owner (`server_error`,
+  cause `oauth2.ErrSubjectIsClient`). An error
   whose code the endpoint cannot send reaches the hook as a `server_error`
   whose cause is the original. An error answered with a bare page because
   `AuthorizeConfig.TrustedRedirect` does not trust the client reaches the
@@ -116,8 +125,10 @@ The hook fires for:
 The `oidc/provider` OpenID Provider reports through the same
 `ServerConfig.OnError`: its `/authorize` and `/token` refusals travel as the
 extension errors above — a contract violation by the application's
-`Interaction`, a key source or claims source failure, an invalid issuer, all
-as a `server_error` carrying the cause — and its own handlers report theirs
+`Interaction`, a key source or claims source failure, an invalid issuer (the
+core refuses it first, `oauth2.ErrInvalidIssuer`, which
+`oidcprovider.ErrInvalidIssuer` wraps), all as a `server_error` carrying the
+cause — and its own handlers report theirs
 directly: every UserInfo refusal as an `*oauth2.Error` with its RFC 6750 code
 (`invalid_request`, `invalid_token`, `insufficient_scope`) and cause, and a
 discovery, JWK Set or UserInfo failure as a `server_error`. A UserInfo request
@@ -159,8 +170,8 @@ storage layer, so apply the same redaction rules you apply to your logs.
 A failing core span records **the class of its error, never the error
 text**: the status description and the OpenTelemetry `error.type` attribute
 are `security.ErrorClass(err)` — `invalid_credentials`, `token_expired`,
-`unavailable`, `access_denied`, … or `_OTHER` for an error that wraps no
-security sentinel — and no `exception` event is added. The error text can
+`unavailable`, `too_many_attempts`, `access_denied`, … or `_OTHER` for an
+error that wraps no security sentinel — and no `exception` event is added. The error text can
 hold user input (a username, a password typed in the username field) and
 the wrapped errors of your stores; it reaches only the caller, which may log
 it server-side. `error.type` is not set on success.
@@ -193,6 +204,14 @@ the middleware runs inside a route, never the raw path.
 | `grpcsec.Authenticate` | Per RPC, unary and stream interceptors          | `rpc.method` (string), `security.authenticated` (bool)       | inherited from the core |
 | `grpcsec.Authorize`    | `UnaryAuthorize` / `StreamAuthorize`            | none directly — delegates to `security.AccessDecisionManager.Decide` | inherited from the core |
 
+A panic of the security pipeline — an extractor, an authenticator, a
+voter — is recovered (grpc-go recovers none, so it would end the process)
+and answered `Internal`: the span gets the error status with the
+description `_OTHER`, `error.type=_OTHER` and a `panic recovered` event,
+never the panic value, which may hold a credential — the application
+receives it through `grpcsec.WithPanicHandler`. An outer recovery
+interceptor no longer sees these panics.
+
 `grpcsec` deliberately does **not** open an `rpc` span — that belongs to
 `otelgrpc`, which you compose alongside these interceptors. `rpc.method` is
 the full method gRPC routed the call to; behind a `grpc.UnknownServiceHandler`
@@ -215,6 +234,7 @@ to `otelconnect`, which you compose alongside these interceptors.
 | `jwtsec.Signer.Sign`  | `Signer.Sign`      | `jwt.alg` (string), `jwt.kid` (string)                  | —                                                                     |
 | `jwtsec.Verifier.Verify` | `Verifier.Verify` | `jwt.alg` (string), `jwt.kid` (string, clipped), `jwt.iss` (string, clipped) | `parse` (size bound, encoding, header, disallowed alg), `typ`, `kid` (no single key, key set unavailable, key bound to another algorithm or invalid), `signature`, `unmarshal` (claims), `claims` |
 | `jwtsec.VerifySignature` | `VerifySignature` | `jwt.alg` (string), `jwt.kid` (string, clipped)         | `parse` (disallowed alg included), `kid` (no single key, key bound to another alg or invalid), `signature` |
+| `jwtsec.BearerVerifier.ActiveTokenCheck` | the `ActiveTokenCheck` of a `BearerVerifier` built with `WithActiveTokenCheck`, for a token that passed every other check | `error.type` (string, on failure) | the error class only: `invalid_credentials` (inactive), `unavailable` — never the check's error text |
 | `jwtsec.RemoteJWKS.Fetch` | a fetch of the remote JWK Set — a new root span (the fetch outlives the request that started it) linked to the caller's span | `jwt.jwks.url` (string, without userinfo, query or fragment), `jwt.jwks.keys` (int, kept), `jwt.jwks.ignored` (int, unusable keys skipped) | `fetch` |
 
 Values taken from a token (`jwt.kid`, `jwt.alg` of a refused token,
