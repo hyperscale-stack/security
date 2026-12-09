@@ -512,6 +512,16 @@ func TestRemoteJWKSWithHTTPClientIsAnOptOut(t *testing.T) {
 	_, err = p.KeySet(context.Background())
 	require.ErrorIs(t, err, outbound.ErrResponseTooLarge, "the 1 MiB bound holds without the outbound client")
 
+	set := jwksJSON(t, sigKey(pub))
+	exact := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(append(set, strings.Repeat(" ", 1<<20-len(set))...))
+	}))
+	t.Cleanup(exact.Close)
+
+	p, err = jwtsec.NewRemoteJWKS(exact.URL, jwtsec.WithHTTPClient(&http.Client{}))
+	require.NoError(t, err)
+	assert.True(t, hasKey(t, p, "k"), "a set of exactly 1 MiB is read")
+
 	// A hung upstream and a client without timeout: the fetch is bounded.
 	release := e.hold()
 	defer release()

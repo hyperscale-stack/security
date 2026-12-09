@@ -238,3 +238,22 @@ func TestPublicKeyValidateRefusesPrivateMaterial(t *testing.T) {
 	short := jwtsec.PublicKey{KeyID: "k", Algorithm: jwtsec.EdDSA, Key: ed25519.PublicKey(edPub.Key.(ed25519.PublicKey)[:16])}
 	require.ErrorIs(t, short.Validate(), jwtsec.ErrInvalidKey)
 }
+
+// TestPublicKeyValidateRSAExponent: an RSA public exponent must be above 1
+// (RFC 8017 §3.1: 3 <= e <= n-1); with e = 1 any message "verifies" as its
+// own signature.
+func TestPublicKeyValidateRSAExponent(t *testing.T) {
+	t.Parallel()
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	for e, ok := range map[int]bool{65537: true, 3: true, 1: false, 0: false} {
+		pub := jwtsec.PublicKey{KeyID: "k", Algorithm: jwtsec.RS256, Key: &rsa.PublicKey{N: key.N, E: e}}
+		if ok {
+			require.NoError(t, pub.Validate(), e)
+		} else {
+			require.ErrorIs(t, pub.Validate(), jwtsec.ErrInvalidKey, e)
+		}
+	}
+}
