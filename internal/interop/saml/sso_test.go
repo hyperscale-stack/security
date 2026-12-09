@@ -22,7 +22,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const rsaSHA256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+const (
+	rsaSHA1   = "http://www.w3.org/2000/09/xmldsig#rsa-sha1"
+	rsaSHA256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+)
 
 // federation is one crewjam IdP and one SP connection ("acme") that
 // imported each other's metadata.
@@ -189,8 +192,9 @@ func TestUnsignedAuthnRequests(t *testing.T) {
 func TestSHA1Policy(t *testing.T) {
 	t.Parallel()
 
-	// crewjam signs with rsa-sha1 and SHA-1 digests by default.
-	f := federate(t, "", spOptions{}, nil)
+	// rsa-sha1 signs with SHA-1 digests too. Set explicitly: crewjam signs
+	// with rsa-sha256 by default since v0.6.
+	f := federate(t, rsaSHA1, spOptions{}, nil)
 	b := newBrowser(t, f.sp.srv)
 
 	status, out := f.login(t, b)
