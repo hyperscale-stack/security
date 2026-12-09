@@ -16,6 +16,15 @@ legacy packages (`authentication/`, `authorization/`, the in-tree
 
 ### Added
 
+- **Evidence beyond the unit tests** (audit of 2026-12-09, reports in
+  [docs/audits](docs/audits/README.md)): the OpenID Foundation suite's OP
+  plans also run under `oauth2.Profile20BCP` (`make conformance`); `make
+  fuzz` fuzzes every target beyond its seeds; `make mutation` runs gremlins
+  (pinned in `tools/gremlins`) on `oauth2` and `jwt`; `TestCorpus` fails
+  when the etree, gosaml2 or goxmldsig version differs from the one the
+  SAML corpus was generated with, and
+  [docs/saml-sp.md](docs/saml-sp.md#37-what-the-verifier-libraries-are-relied-on-for)
+  lists the behaviours of those libraries the wrapping defence relies on.
 - `jwt`: `WithActiveTokenCheck(ActiveTokenCheck)` makes `BearerVerifier`
   ask, after every other check, whether a verified access token is still
   active — a lookup by `oauth2.HashToken(nil, token)` in a store shared with

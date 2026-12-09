@@ -21,7 +21,7 @@ and the OAuth 2.0 Security BCP (RFC 9700).
 | Independent implementations | `internal/interop/oidcop`, `internal/interop/oidcrp`          | CI                           | our provider through go-oidc + x/oauth2; our client against zitadel/oidc and real metadata      |
 | Real stores                 | `internal/interop/oidcstack` (`TestRealBackend*`)             | CI (`make test-backends`)    | atomic consumption of login transactions on PostgreSQL 16, MySQL 8.0, Redis 7.4                |
 | Browser end to end          | `e2e/oidc` (Tales), `internal/interop/oidcrp` (chromedp)      | opt-in, local                | the two examples through HTTP and a real Chrome; SameSite behaviour of the binding cookie       |
-| OpenID Foundation suite     | `internal/interop/oidcstack/conformance` (`make conformance`) | opt-in, local                | the suite's OP and RP plans, every module's result pinned                                       |
+| OpenID Foundation suite     | `internal/interop/oidcstack/conformance` (`make conformance`) | opt-in, local                | the suite's OP plans under `Profile20` and `Profile20BCP` and its RP plans, every module's result pinned |
 | Live                        | `OIDC_LIVE_DISCOVERY=1`, `make e2e-oidc-live`                 | opt-in, manual               | real providers' metadata; a real account's sign-in                                              |
 
 In the tables, test names refer to `oidc/provider` (column Provider) or
@@ -137,8 +137,43 @@ over HTTP and attacks the pair. Every attack fails with its exact reason:
 | Key rotation, abrupt rotation, withdrawal of a leaked key                                  | bounded key-set cache (see [oidc-client.md](oidc-client.md#provider-keys-and-rotation))  | `TestDocumentedRotationIsInvisibleToTheClient`, `TestAbruptRotationWithinTheRefreshInterval`, `TestKeyWithdrawalWindow`, `TestUnknownKeysTriggerABoundedRefresh` |
 | Storage, network and endpoint failures                                                     | fail closed, nothing exposed, the code never retried                                      | `TestProviderStorageFailuresReachTheClient`, `TestTransactionStoreDownAtTheCallback`, `TestTokenResponseLostAfterCommit`, `TestTokenEndpointTimeout`, `TestJWKSOutage`, `TestDiscoveryOutage` |
 
-Each library check these tests rely on was mutated (26 mutants of the
-client, the provider and `oauth2`): every mutant is detected.
+### Mutation testing
+
+The claim recorded here until December 2026 — 26 hand-made mutants of the
+client, the provider and `oauth2`, every one detected — was never
+archived and cannot be reproduced. It is replaced by a tooled measure:
+`make mutation` (gremlins v0.8.0, `tools/gremlins`; the default operators
+plus inverted logical operators and loop controls; each mutant against the
+tests of its package and of the packages that import it). Run of
+2026-12-09, on an idle machine:
+
+| Module                          | Killed | Lived | Timed out | Not covered | Not viable |
+| ------------------------------- | ------ | ----- | --------- | ----------- | ---------- |
+| `oauth2` but `oauth2/storetest` | 606    | 14    | 34        | 3           | 23         |
+| `oauth2/storetest`              | 28     | 23    | 0         | 3           | 61         |
+| `jwt`                           | 433    | 0     | 8         | 5           | 9          |
+
+- Timed out: the mutant makes a test loop, so it is detected. Not viable:
+  the mutant does not compile.
+- The 14 surviving mutants of `oauth2` are equivalent: they change no
+  observable behaviour. A `<` turned into `<=` where both sides then take
+  the same path (`token_endpoint.go` `expiresIn`, `token/opaque.go`,
+  `internal/param`, `redirect_uri.go` `loopbackParts`, the minimum lengths
+  of a Basic header in `clientauth`); `if err := enc.Encode(…); err != nil
+  { _ = err }` after the status line is written (token, introspection,
+  metadata); `%#v` of a `DefaultClient`, which prints `String` either way;
+  and the client-store guards of `client_issuer.go`, which treat a missing
+  client the same way under the mutation.
+- The 23 surviving mutants of `oauth2/storetest` weaken checks of the
+  shared store conformance suite (mostly the instants of its fixtures)
+  that no store of this repository fails and that its self-test against
+  lying stores does not cover: open.
+- Every other surviving mutant of the first run was a missing test, now
+  written: character classes of RFC 3986 and RFC 6749 checked byte by
+  byte, the base64url alphabet, a leading NUL in a nonce or extension
+  data, an RSA exponent of 1, a JWK Set of exactly 1 MiB, the input ends
+  of the surrogate-escape scan, the constructors' dependencies one by one.
+- `oidc/provider` and `oidc/client` are not part of the run yet.
 
 ## End-to-end suites
 
@@ -169,8 +204,10 @@ relying-party and browser file on fresh servers.
   `LIVE_OIDC_CLIENT_SECRET`, the secret staying in the relying party's
   environment.
 
-Recorded run (2026-10-12, macOS arm64, Chrome 154.0.8037.98, Tales
-v0.1.0-rc.23): 21 scenarios, 129 steps, all passed. Run against builds with
+Recorded runs: 2026-10-12 (macOS arm64, Chrome 154.0.8037.98, Tales
+v0.1.0-rc.23) and 2026-12-09 on `3724517` (macOS 27.2 arm64, Chrome
+158.0.8127.108, Tales v0.1.0-rc.23): 21 scenarios, 129 steps, all passed.
+Run against builds with
 a library or example check removed, the suite failed for six of seven
 (replay and reuse revocation, RFC 9207 `iss`, the store's binding check,
 the relying party's cross-origin protection, the provider's login CSRF
@@ -181,19 +218,30 @@ also enforced by the example application itself.
 
 `make conformance` (`internal/interop/oidcstack/conformance/run.sh`) runs a
 local copy of the suite against both modules; it is opt-in and never part
-of CI. Prerequisites: Docker with compose v2.24 or later, Go, Python 3,
-openssl, curl and a checkout of the suite at commit `11999aad` with its
-prebuilt images (`OIDF_SUITE_DIR`, see the script's header).
+of CI. Prerequisites: Docker with
+compose v2.24 or later, Go, Python 3.10 or later (`PYTHON`), openssl, curl
+and a checkout of the suite at commit `11999aad` (tag `release-v5.3.2`)
+with its prebuilt images (`OIDF_SUITE_DIR`, see the script's header).
 
 ### Setup
 
-- Suite: version 5.3.2, revision `11999aa`, images pinned by digest in
-  `compose.override.yml`; its database in memory, its ports on the loopback
+- Suite: version 5.3.2, revision `11999aa`, images pinned to the
+  `release-v5.3.2` tag and the digest of its multi-platform index in
+  `compose.override.yml` (the digests of `latest` recorded until December
+  2026 are no longer served); its database in memory, its ports on the loopback
   interface, its nginx serving a certificate of the run's CA for
   `localhost.emobix.co.uk`.
 - OP side: `TestConformanceOPHelperProcess` serves `oidc/provider` at
-  `https://host.docker.internal:9443` (TLS from the run's CA) under
-  `oauth2.Profile20` — the Basic plan sends PKCE in a single module — with
+  `https://host.docker.internal:9443` (TLS from the run's CA), once under
+  `oauth2.Profile20` and once under `oauth2.Profile20BCP`
+  (`OIDC_CONFORMANCE_OP_PROFILES`), each run against its own expectations
+  (`testdata/op-expected-{failures,skips}-<profile>.json`). The Basic plan
+  sends PKCE in a single module, and `Profile20BCP` requires it of every
+  client: under that profile the Basic plan runs only the modules of
+  `testdata/op-modules-oauth2.0-bcp.txt`, the ones that can complete
+  there (the PKCE module, and those that end before a code is issued);
+  the other `Profile20BCP` behaviours are covered in CI by
+  `internal/interop/oidcstack`, whose provider runs under it. The provider has
   the root issuer and the path issuer `/tenant-a`, RS256, PS256 and ES256
   keys, static clients `conformance-1` (`client_secret_basic` and
   `client_secret_post`) and `conformance-2`, every standard claim, and a
@@ -218,17 +266,36 @@ prebuilt images (`OIDF_SUITE_DIR`, see the script's header).
 
 ### Results
 
-Run of 2026-10-12 (branch of #86 with the harness, reproduced by its review
-at `ce1c2fa`; macOS 26 arm64,
-Docker 29.8.1, Go 1.26.5): every module ran to completion as expected.
+Run of 2026-12-09 on `3724517` (the audit's `db3f468` plus the dependency
+update #161 and this harness; macOS 27 arm64, Docker 29.10.1, Go 1.27.4,
+Python 3.13.18; suite 5.3.2 `11999aa`): every module ran to completion as
+expected, under both profiles. Under `Profile20`, every module ends as in
+the previous run (2026-10-12, `ce1c2fa`, Go 1.26.5, `Profile20` only).
 
-OP plans:
+OP plans under `oauth2.Profile20`:
 
 | Plan (configuration)                                                        | Passed | Review | Warning (expected) | Skipped (expected) | Failed |
 | --------------------------------------------------------------------------- | ------ | ------ | ------------------ | ------------------ | ------ |
 | `oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]` | 29 | 4 | 1 | 1 | 0 |
 | `oidcc-config-certification-test-plan` (root issuer)                         | 1      | 0      | 0                  | 0                  | 0      |
 | `oidcc-config-certification-test-plan` (path issuer `/tenant-a`)             | 1      | 0      | 0                  | 0                  | 0      |
+
+The Basic plan checked 1,871 conditions; none failed.
+
+OP plans under `oauth2.Profile20BCP` (the Basic plan restricted to
+`testdata/op-modules-oauth2.0-bcp.txt`):
+
+| Plan (configuration)                                                        | Passed | Review | Warning (expected) | Skipped (expected) | Failed |
+| --------------------------------------------------------------------------- | ------ | ------ | ------------------ | ------------------ | ------ |
+| `oidcc-basic-certification-test-plan[…]`: `oidcc-ensure-request-with-valid-pkce-succeeds`, `oidcc-response-type-missing`, `oidcc-ensure-registered-redirect-uri`, `oidcc-ensure-request-object-with-redirect-uri` | 2 | 2 | 0 | 0 | 0 |
+| `oidcc-config-certification-test-plan` (root issuer)                         | 1      | 0      | 0                  | 0                  | 0      |
+| `oidcc-config-certification-test-plan` (path issuer `/tenant-a`)             | 1      | 0      | 0                  | 0                  | 0      |
+
+The two reviews are the `redirect_uri` modules, as under `Profile20`. Run
+whole under `Profile20BCP`, the Basic plan stops at its first modules: the
+provider refuses their authorization requests without PKCE
+(`invalid_request`), the suite marks them INTERRUPTED and its runner aborts
+after three in a row.
 
 - Review: `oidcc-prompt-login` and `oidcc-max-age-1` wait for an image of the
   login page shown again; with no login page (headless interaction) the run
@@ -314,12 +381,14 @@ The release process itself (versions, order, `make release-check`) is in
 1. CI is green (`make sync build test lint`, `make test-backends`): every
    test cited above.
 2. `make e2e-oidc` passes: 21 scenarios.
-3. `make conformance` exits 0: every OP module ends as listed above (one
-   expected warning, one expected skip, four reviews whose images are those
-   described under Results — the suite's callback page for
-   `oidcc-prompt-login` and `oidcc-max-age-1`, which have no login page to
-   show, the provider's error page for the two `redirect_uri` modules),
-   every RP module as `testdata/rp-expected.json` pins.
+3. `make conformance` exits 0: under `Profile20`, every OP module ends as
+   listed above (one expected warning, one expected skip, four reviews
+   whose images are those described under Results — the suite's callback
+   page for `oidcc-prompt-login` and `oidcc-max-age-1`, which have no login
+   page to show, the provider's error page for the two `redirect_uri`
+   modules); under `Profile20BCP`, the listed modules end as above (two
+   reviews, the `redirect_uri` modules); every RP module as
+   `testdata/rp-expected.json` pins.
 4. When the stores or the provider's key handling changed, the opt-in
    runs too: `OIDC_BROWSER_TESTS=1`, `OIDC_LIVE_DISCOVERY=1` (the real
    stores run in CI, item 1).
@@ -331,3 +400,4 @@ outcome is a change to review like code: it carries its rationale.
 | Date       | Commit    | Suite          | `make e2e-oidc` | `make conformance` |
 | ---------- | --------- | -------------- | --------------- | ------------------ |
 | 2026-10-12 | `ce1c2fa` | 5.3.2 `11999aa` | 21/21 passed    | as expected        |
+| 2026-12-09 | `3724517` | 5.3.2 `11999aa` | 21/21 passed    | as expected (`Profile20` and `Profile20BCP`) |

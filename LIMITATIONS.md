@@ -249,8 +249,10 @@ matrix. Not supported, and never advertised:
 - **No certification** — the OpenID Foundation conformance suite's OP
   plans run locally (`make conformance`, results in
   [docs/oidc-conformance.md](docs/oidc-conformance.md)); a local run is no
-  certification. Its Basic plan needs `oauth2.Profile20`: it sends PKCE in
-  a single module, and the default profile refuses requests without it.
+  certification. Its Basic plan runs whole under `oauth2.Profile20` only:
+  it sends PKCE in a single module, and the default profile refuses
+  requests without it, so under `Profile20BCP` it runs the modules that
+  can complete there.
   `acr_values` stay voluntary (a warning of the suite when the application
   asserts no requested `acr`).
 

@@ -71,9 +71,11 @@ make release-check TAG=oauth2/v1.0.0 # pre-push check of a release tag (docs/rel
 make sync       # go work sync
 make bench      # benchmarks across all modules
 make coverage   # go tool cover -func on the aggregated profile
+make fuzz       # every Fuzz* target beyond its seeds (FUZZTIME, FUZZ_FILTER; scripts/fuzz.sh)
+make mutation   # opt-in: gremlins (tools/gremlins) on the oauth2 and jwt modules -> build/mutation
 make e2e        # opt-in browser suites (Tales + Chrome: e2e/saml, e2e/oidc), never in CI
 make e2e-oidc   # only the OIDC one (make e2e-saml: only the SAML one)
-make conformance # opt-in: the OpenID Foundation suite against oidc/provider and oidc/client (Docker, OIDF_SUITE_DIR)
+make conformance # the OpenID Foundation suite against oidc/provider (Profile20 and Profile20BCP) and oidc/client (Docker, Python >= 3.10, OIDF_SUITE_DIR)
 ```
 
 To run a **single test** or work on one module, `cd` into that module first
@@ -439,7 +441,10 @@ by response content).
   `saml/sp/store/sql`, `saml/sp/store/redis`; all must pass
   `saml/sp/storetest`.
 - `saml/sp/testdata/corpus` pins 390 entries over 360 signed adversarial
-  responses, stored uncompressed (review them as text diffs); after a
+  responses, stored uncompressed (review them as text diffs). `TestCorpus`
+  fails when the etree, gosaml2 or goxmldsig version differs from the
+  manifest's `generatedWith`: review the upgrade against
+  `docs/saml-sp.md` §3.7, then regenerate. After a
   deliberate change regenerate it with `go test -run '^TestCorpusGenerate$'
   -count=1 . -args -corpus.update` (in `saml/sp`): regeneration is
   byte-identical only with the toolchain recorded in the manifest
@@ -481,7 +486,7 @@ by response content).
   checkout (a module zip has neither the mocks nor `.mockery.yaml`). Never
   hand-write a `Mock<Interface>` identifier or a `mock_*` file (git-ignored).
 - **Tools**: one module per tool under `tools/` (golangci-lint, govulncheck,
-  goveralls, mockery), outside `go.work`, so their dependencies never reach a library
+  goveralls, gremlins, mockery, osv-scanner), outside `go.work`, so their dependencies never reach a library
   `go.mod` and each tool builds with exactly its own tested dependency set.
   `make tools` installs them into `build/bin` (checksum-verified by each
   tool's `go.sum`). Bump one with

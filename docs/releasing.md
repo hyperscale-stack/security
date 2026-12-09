@@ -195,7 +195,7 @@ requirements are the `github.com/hyperscale-stack/security…` lines of its
   - Dependabot's image ships an older Go than the `go` line, so every
     `gomod` job downloads the toolchain (`GOTOOLCHAIN=auto`): look for a
     toolchain download error.
-  - For `/tools/*`, check that the five tools are seen: they are
+  - For `/tools/*`, check that the six tools are seen: they are
     `// indirect` requirements, allowed by name.
   - Fallback while an entry fails: bump by hand. For a workspace dependency:
     `cd <module> && go get <module path>@<version>`, then `make tidy`. For a
