@@ -5,6 +5,9 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  # The Release workflow runs the whole of it, the real-backend store
+  # suites included, before publishing a tag.
+  workflow_call:
 
 # Read-only token for every job: nothing in this workflow writes to the
 # repository, its packages or its pull requests.
@@ -53,6 +56,19 @@ jobs:
 
       - name: Test all modules (race + coverage)
         run: make test
+
+      # The coverage floor (scripts/coverage-floor.txt) and the 80% minimum
+      # per package; on a pull request, the floor never goes below the base
+      # branch's.
+      - name: Check the coverage
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch --quiet --depth 1 origin "$BASE_REF"
+            export COVERAGE_BASE_REF=FETCH_HEAD
+          fi
+          make coverage-check
 
       - name: Lint all modules
         run: make lint

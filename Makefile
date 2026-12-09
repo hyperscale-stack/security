@@ -97,6 +97,13 @@ coveralls: $(BIN_DIR)/goveralls
 coverage: $(BUILD_DIR)/coverage.out
 	@go tool cover -func ./$(BUILD_DIR)/coverage.out
 
+# The coverage floor (scripts/coverage-floor.txt, which only goes up) and the
+# 80% minimum per package, on the profile `make test` wrote: CI fails below
+# either (scripts/coverage-check.sh).
+.PHONY: coverage-check
+coverage-check:
+	@./scripts/coverage-check.sh
+
 .PHONY: coverage-html
 coverage-html: $(BUILD_DIR)/coverage.out
 	@go tool cover -html ./$(BUILD_DIR)/coverage.out
@@ -165,8 +172,9 @@ fuzz: generate
 mutation: generate $(BIN_DIR)/gremlins
 	@GREMLINS=$(BIN_DIR)/gremlins ./scripts/mutation.sh
 
-# Opt-in browser suites (Tales and Chrome, prerequisites in docs/saml-sp.md
-# and e2e/oidc/run.sh): never part of `make test` nor of CI.
+# Browser suites (Tales and Chrome, prerequisites in docs/saml-sp.md and
+# e2e/oidc/run.sh): never part of `make test`; the Conformance workflow runs
+# e2e-oidc every week and on every release tag.
 .PHONY: e2e
 e2e: e2e-saml e2e-oidc
 
@@ -179,7 +187,8 @@ e2e-oidc:
 	@./e2e/oidc/run.sh
 
 # The OpenID Foundation conformance suite against oidc/provider (OP plans) and
-# oidc/client (RP plans), locally: opt-in, never in CI, not a certification
+# oidc/client (RP plans): not a certification, never part of `make test`;
+# the Conformance workflow runs it every week and on every release tag
 # (prerequisites in internal/interop/oidcstack/conformance/run.sh).
 .PHONY: conformance
 conformance:
