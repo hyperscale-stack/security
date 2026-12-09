@@ -1,0 +1,131 @@
+name: Conformance
+
+# The OpenID Connect evidence that `make test` cannot give, on a schedule,
+# on every release tag and on demand:
+#
+#   - the OpenID Foundation conformance suite (make conformance): the OP
+#     plans against oidc/provider under oauth2.Profile20 and
+#     oauth2.Profile20BCP, the RP plans against oidc/client. A module whose
+#     result differs from the expectations pinned under
+#     internal/interop/oidcstack/conformance/testdata fails the job;
+#   - the Tales end-to-end suite of the OpenID Connect examples in headless
+#     Chrome (make e2e-oidc).
+#
+# Both publish what they produced as artifacts. Not an OpenID
+# Certification (docs/oidc-conformance.md). A pull request runs it when it
+# changes the harness, the scenarios or this workflow.
+on:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC
+  push:
+    tags:
+      - "v[0-9]*"
+      - "**/v[0-9]*"
+  pull_request:
+    branches: [master]
+    paths:
+      - .github/workflows/conformance.yml
+      - internal/interop/oidcstack/conformance/**
+      - e2e/oidc/**
+  workflow_dispatch:
+
+# Read-only token: nothing here writes to the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The suite's commit (tag release-v5.3.2): its run-test-plan.py and
+  # docker-compose-prebuilt.yml; compose.override.yml pins its images.
+  OIDF_SUITE_COMMIT: 11999aad62ec292f36101410d9d5b761d44903ff
+  # Tales v0.1.0-rc.23, as e2e/oidc/run.sh documents.
+  TALES_COMMIT: d50dd8bdfae9886996fa280072a698df0c0f24ad
+
+jobs:
+  oidf:
+    name: OpenID Foundation suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.work
+          # Runs on release tags: never reads a cache another run wrote.
+          cache: false
+
+      # run.sh installs the suite's Python requirements, pinned by hash in
+      # testdata/requirements.txt, into a virtual environment of the run.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Fetch the conformance suite
+        run: |
+          git init --quiet "$RUNNER_TEMP/conformance-suite"
+          cd "$RUNNER_TEMP/conformance-suite"
+          git fetch --quiet --depth 1 https://gitlab.com/openid/conformance-suite.git "$OIDF_SUITE_COMMIT"
+          git checkout --quiet FETCH_HEAD
+
+      - name: Run the OP and RP plans
+        run: OIDF_SUITE_DIR="$RUNNER_TEMP/conformance-suite" PYTHON=python3 make conformance
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-${{ github.run_id }}
+          # Without the run's TLS keys, virtual environment and binary.
+          path: |
+            build/conformance
+            !build/conformance/tls
+            !build/conformance/venv
+            !build/conformance/conformance.test
+          retention-days: 90
+          if-no-files-found: error
+
+  e2e-oidc:
+    name: End to end (Chrome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.work
+          # Runs on release tags: never reads a cache another run wrote.
+          cache: false
+
+      # Outside the workspace: Tales' own dependencies, checksum-verified
+      # against sum.golang.org.
+      - name: Install Tales
+        run: GOWORK=off go install "github.com/tales-testing/tales/cmd/tales@$TALES_COMMIT"
+
+      # The runner's Google Chrome; Tales runs it headless.
+      - name: Run the scenarios
+        run: CHROME_PATH="$(command -v google-chrome)" make e2e-oidc
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-oidc-${{ github.run_id }}
+          path: |
+            build/e2e-oidc
+            !build/e2e-oidc/bin
+          retention-days: 90
+          if-no-files-found: error
