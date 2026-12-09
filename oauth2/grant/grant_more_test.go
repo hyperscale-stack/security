@@ -30,11 +30,18 @@ func TestGrantTypes(t *testing.T) {
 func TestConstructorsPanicWithoutDeps(t *testing.T) {
 	t.Parallel()
 
-	bad := grant.Config{} // no Storage, no AccessTokens
-
-	assert.Panics(t, func() { grant.NewAuthorizationCode(bad) })
-	assert.Panics(t, func() { grant.NewClientCredentials(bad) })
-	assert.Panics(t, func() { grant.NewRefreshToken(bad) })
+	// Each dependency is required on its own: neither, and each one
+	// missing while the other is set.
+	for name, bad := range map[string]grant.Config{
+		"no Storage, no AccessTokens": {},
+		"no AccessTokens":             {Storage: newStore()},
+		"no Storage":                  {AccessTokens: newAccessGen()},
+	} {
+		assert.Panics(t, func() { grant.NewAuthorizationCode(bad) }, name)
+		assert.Panics(t, func() { grant.NewClientCredentials(bad) }, name)
+		assert.Panics(t, func() { grant.NewRefreshToken(bad) }, name)
+		assert.Panics(t, func() { grant.NewLegacyPassword(bad, fakeROVerifier{subject: subject}) }, name)
+	}
 }
 
 // --- authorization_code edge cases --------------------------------------
