@@ -30,7 +30,7 @@ legacy packages (`authentication/`, `authorization/`, the in-tree
   plans) and `make e2e-oidc` every week and on every release tag; the
   `Fuzz` workflow fuzzes every target every week, keeps each corpus and
   opens an issue on a failing input; `make coverage-check` fails the build
-  below the coverage floor (`scripts/coverage-floor.txt`, 98.5%, which
+  below the coverage floor (`scripts/coverage-floor.txt`, 98.4%, which
   only goes up) or below 80% in a package; a release is published only
   after the store suites ran on real servers.
 - `jwt`: `WithActiveTokenCheck(ActiveTokenCheck)` makes `BearerVerifier`
