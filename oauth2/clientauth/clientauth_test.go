@@ -150,6 +150,16 @@ func TestBasicMethodAndMatch(t *testing.T) {
 	withBasic := httptest.NewRequest(http.MethodPost, "/", nil)
 	withBasic.Header.Set("Authorization", basicHeader("c1", "s3cr3t"))
 	assert.True(t, b.Match(withBasic))
+
+	for header, want := range map[string]bool{
+		"basic YzE6czNjcjN0": true,  // the scheme is case-insensitive (RFC 7235 §2.1)
+		"Digest username=x":  false, // another scheme
+		"Basic":              false, // too short to carry credentials
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.Header.Set("Authorization", header)
+		assert.Equal(t, want, b.Match(r), header)
+	}
 }
 
 func TestBasicAuthenticate(t *testing.T) {
