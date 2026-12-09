@@ -688,11 +688,11 @@ to the cookie, login or ACS code of `saml/sp`.
 
 Recorded on 2026-10-12, re-run on 2026-10-13 after the security audit
 fixes; the browser suite was re-run on 2026-10-21 after the example's
-login gate changed:
+login gate changed, and the crewjam/saml row on 2026-12-09 with v0.6.3:
 
 | Peer | Version | How | Result |
 | --- | --- | --- | --- |
-| crewjam/saml IdP | v0.5.1 | CI, in process | pass |
+| crewjam/saml IdP | v0.6.3 | CI, in process | pass |
 | Keycloak (Apache Santuario) | 26.7.4 (`sha256:82a77884…`) | live, K1–K8 | 17/17 subtests pass |
 | Chrome | 155.0.8059.85 | Tales v0.1.0-rc.23, `make e2e-saml` | 16 scenarios pass |
 | PostgreSQL | 16 (`sha256:ca0bd484…`) | CI (`make test-backends`): conformance suite and races (10 rounds, 16 contenders, race detector) | pass |

@@ -265,7 +265,7 @@ PKCE. Not supported, and refused where a provider could select them:
   (JAR), PAR (RFC 9126), the `claims` request parameter.
 - **ID Token formats** — encrypted ID Tokens (JWE), HMAC-signed ones
   (HS256/384/512), `alg=none`, and the fully-specified `Ed25519` algorithm
-  identifier of RFC 9864 (go-jose v4.1.6 knows `EdDSA` only).
+  identifier of RFC 9864 (go-jose v4.1.9 knows `EdDSA` only).
 - **Keys named or carried by the ID Token** — an ID Token whose JOSE header
   holds `jwk`, `x5c`, `jku` or `x5u`, whatever its value, is refused
   (`ErrIDTokenMalformed`) before it is parsed: keys come from the issuer's

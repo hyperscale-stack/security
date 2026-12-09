@@ -771,9 +771,9 @@ legacy packages (`authentication/`, `authorization/`, the in-tree
   builds the module as a consumer resolves it, without its in-repo
   `replace` directives. The first release of every module is `v1.0.0`; the
   checklist is [docs/releasing.md](docs/releasing.md).
-- **Development tools in their own modules**: golangci-lint (v2.14.0, Go
-  1.27 support), govulncheck (v1.9.0), goveralls (v0.0.12), mockery
-  (v3.8.1) and osv-scanner (v2.7.0) are pinned in one module each under
+- **Development tools in their own modules**: golangci-lint (v2.16.0, Go
+  1.27 support), govulncheck (v1.10.0), goveralls (v0.0.12), mockery
+  (v3.9.2) and osv-scanner (v2.7.1) are pinned in one module each under
   `tools/`, outside `go.work`.
   The core module no longer declares the mockery `tool` directive: a
   consumer importing only the core now resolves 23 modules instead of 50,

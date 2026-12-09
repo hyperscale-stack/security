@@ -95,7 +95,7 @@ type identityProvider struct {
 }
 
 // newIdentityProvider starts an IdP signing with key and signatureMethod
-// ("" keeps crewjam's default, rsa-sha1).
+// ("" keeps crewjam's default, rsa-sha256 for an RSA key).
 func newIdentityProvider(t testing.TB, key testKey, signatureMethod string) *identityProvider {
 	t.Helper()
 

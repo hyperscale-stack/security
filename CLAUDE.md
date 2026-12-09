@@ -486,7 +486,7 @@ by response content).
   `make tools` installs them into `build/bin` (checksum-verified by each
   tool's `go.sum`). Bump one with
   `cd tools/<name> && GOWORK=off go get -tool <package>@<version>`.
-- **Lint**: `golangci-lint` v2.14.0, `default: none` + ~30 explicitly-enabled
+- **Lint**: `golangci-lint` v2.16.0, `default: none` + ~30 explicitly-enabled
   linters including `gosec`, `wrapcheck`, `errorlint`, `wsl_v5`,
   `forcetypeassert`. `gocyclo` max complexity 18. Tests are excluded from
   lint (`run.tests: false`). All wrapped errors must keep `%w`.
