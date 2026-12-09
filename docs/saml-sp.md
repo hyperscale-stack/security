@@ -264,6 +264,32 @@ A response carrying hundreds of group memberships exceeds the element cap
 (`ErrResponseTooLarge`). Filter the groups the IdP releases rather than
 raising limits.
 
+### 3.7 What the verifier libraries are relied on for
+
+The signature work is done by gosaml2 v0.12.0 and goxmldsig v1.6.1 (with
+etree v1.8.1); this module writes no XML-DSig or canonicalization code.
+Read from their sources at those versions (`decode_response.go` of
+gosaml2, `validate.go` and `etreeutils/namespace.go` of goxmldsig), these
+are the behaviours the wrapping defence depends on, and what the SP adds
+where the library is wider than the policy:
+
+| Behaviour of the library | Where | What the SP adds |
+| --- | --- | --- |
+| **Verified copy.** `ValidationContext.Validate` copies the element, verifies the digest over the transformed, canonical bytes, then parses **those bytes** into a new tree and returns it. Everything decoded afterwards comes from that tree, not from the received one. | goxmldsig `Validate`, end of `validateSignature` | Values are read only from what gosaml2 decodes ([§3.1](#31-signatures-and-what-is-read-from-where)); the raw tree is consulted for refusals only. |
+| **Assertion replaced by its verified copy.** With a signed Response, gosaml2 decodes from the verified Response tree; an Assertion that is a direct child and carries its own signature is verified again, removed and replaced by its verified copy (`RemoveChild` then `AddChild`). With an unsigned Response, each Assertion must be a direct child and is decoded from its own verified copy; the envelope is decoded from the unsigned tree and its assertions list is emptied first. | gosaml2 `ValidateEncodedResponse`, `verifyAssertionSignaturesIfPresent` | The pre-check admits exactly one Assertion, a direct child of the Response, and no other SAML element of that name anywhere; the post-check requires exactly one decoded assertion. |
+| **`SignatureValidated`.** Set on the Response when the Response signature verified, on an Assertion only in the unsigned-Response branch (its own signature verified). A signed Response does not set it on its Assertion. | gosaml2 `ValidateEncodedResponse` | `postcheck.go` refuses unless the Response or the Assertion is marked verified (`ErrInvalidSignature`). |
+| **Which signature counts.** goxmldsig searches the whole subtree for `ds:Signature` and takes the first whose `SignedInfo` has a `Reference` with an empty `URI` or `#` + the element's ID; inclusive C14N 1.0 and 1.1 are accepted as transforms and as `SignedInfo` canonicalization; the `Reference` used is re-read from the verified `SignedInfo`. | goxmldsig `findSignature`, `transform`, `validateSignature` | The pre-check accepts a signature only as a direct child of the Response or of the Assertion, at most one each, with exactly one `Reference` whose `URI` is `#` + its parent's ID (no empty URI), the transforms exactly [enveloped-signature, exclusive C14N], no `ds:Object`, and the algorithms of [§3.2](#32-algorithms-and-keys). |
+| **Certificate selection by `KeyInfo`.** With a `KeyInfo`, only the **first** `X509Certificate` is read and it must be byte-equal (`x509.Certificate.Equal`) to a trusted certificate: no chain, no CA, no key match. Without `KeyInfo`, the single trusted certificate is used; with several it fails (`Missing x509 Element`). A `KeyInfo` without certificate fails (`missing X509Certificate within KeyInfo`). | goxmldsig `verifyCertificate` | A certificate-less `KeyInfo` is cut before verification (it selects nothing) where no digest covers it, refused where one does; without `KeyInfo` and several trusted certificates, each of the three most recent valid ones is tried alone ([§3.1](#31-signatures-and-what-is-read-from-where)). |
+| **Certificate validity.** The trusted certificate selected must be within `NotBefore`/`NotAfter` at the context clock. | goxmldsig `verifyCertificate` | The clock given to gosaml2 is now − `ClockSkew`, so a new certificate is accepted `ClockSkew` after its start of validity. |
+| **Traversal budget.** Each namespace-aware traversal (`NSFindIterate`) starts with a budget of 1 000 nodes, shared with the `NSDetatch` copies made inside it; exhausting it returns `etreeutils.ErrTraversalLimit`. gosaml2 spends it twice on the assertion subtree (detach, then descent). | goxmldsig `NewDefaultNSContext`, `NSTraverse`, `checkSubtreeLimit` | `MaxResponseElements` (450) keeps every accepted response under the budget; the lexical gate refuses a larger one first, and `ErrTraversalLimit` maps to `ErrResponseTooLarge`. |
+| **Token bound and round-trip check.** gosaml2 refuses a document whose `3·count('<')+1` exceeds `MaximumXMLTokens`, and runs mattermost's round-trip validator on the raw bytes before verification. | gosaml2 `parseResponse` | The lexical gate (`xmlgate.go`) is stricter: no DTD, entities or processing instructions, 4 096 tokens, depth 64, no duplicate attribute names whatever the prefix. |
+
+None of these behaviours is configurable from the SP. A new version of
+these libraries may change any of them: `TestCorpus` fails when the
+versions recorded in `testdata/corpus/manifest.json` (`generatedWith`)
+differ from those the build selects, so an upgrade is reviewed against
+this table, then the corpus is regenerated in a commit of its own.
+
 ## 4. Identity mapping
 
 An `Identity` is unique within its connection only. In a multi-tenant
