@@ -1,0 +1,14 @@
+# Modules of the Basic OP plan run under oauth2.Profile20BCP (run.sh).
+#
+# Profile20BCP requires PKCE of every client (RFC 9700 §2.1.1 recommends
+# it for confidential clients; this profile makes it mandatory), and the
+# Basic plan sends PKCE in one module only: every other module that
+# reaches the authorization endpoint is refused there (invalid_request)
+# and the suite interrupts it. Listed here: that PKCE module and the
+# modules that end before a code is issued. The other behaviours under
+# Profile20BCP (code reuse, refresh rotation, prompt, max_age) are covered
+# in CI by internal/interop/oidcstack, whose provider runs under it.
+oidcc-ensure-request-with-valid-pkce-succeeds
+oidcc-response-type-missing
+oidcc-ensure-registered-redirect-uri
+oidcc-ensure-request-object-with-redirect-uri

@@ -45,6 +45,7 @@ const (
 	envOPCert     = "OIDC_CONFORMANCE_OP_CERT"     // the TLS certificate (PEM)
 	envOPKey      = "OIDC_CONFORMANCE_OP_KEY"      // its private key (PEM)
 	envOPCallback = "OIDC_CONFORMANCE_OP_CALLBACK" // the suite's redirect URI for the plans' alias
+	envOPProfile  = "OIDC_CONFORMANCE_OP_PROFILE"  // the oauth2.Profile, as its String (default oauth2.0)
 )
 
 // tenantPath is the path issuer the configuration plan also runs against
@@ -73,8 +74,10 @@ var endUserClaims = map[string]any{
 // per-run client secrets — and the plans' configurations next to it once it
 // listens, and serves until SIGTERM or SIGINT.
 //
-// The provider runs under oauth2.Profile20: the Basic OP plan sends no PKCE
-// but in one module, which the default profile would refuse. Its
+// The provider runs under oauth2.Profile20 unless OIDC_CONFORMANCE_OP_PROFILE
+// names another profile: the Basic OP plan sends no PKCE but in one module,
+// which Profile20BCP refuses (it requires PKCE of every client); run.sh runs
+// the plans under both and pins each run's expected results. Its
 // Interaction is headless: a session cookie, an end-user who authenticates
 // whenever a request needs it (no session, prompt=login, max_age) and
 // consents to everything requested — offline access only with
@@ -90,9 +93,12 @@ func TestConformanceOPHelperProcess(t *testing.T) {
 	require.NotEmpty(t, issuer, envOPIssuer)
 	require.NotEmpty(t, callback, envOPCallback)
 
+	profile, err := conformanceProfile(os.Getenv(envOPProfile))
+	require.NoError(t, err)
+
 	secrets := map[string]string{"conformance-1": randomSecret(t), "conformance-2": randomSecret(t)}
 
-	handler := newConformanceProvider(t, issuer, callback, secrets)
+	handler := newConformanceProvider(t, profile, issuer, callback, secrets)
 
 	ln, err := net.Listen("tcp", os.Getenv(envOPAddr))
 	require.NoError(t, err)
@@ -103,7 +109,7 @@ func TestConformanceOPHelperProcess(t *testing.T) {
 
 	go func() { served <- srv.ServeTLS(ln, os.Getenv(envOPCert), os.Getenv(envOPKey)) }()
 
-	writePlanConfigs(t, filepath.Dir(ready), issuer, callback, secrets)
+	writePlanConfigs(t, filepath.Dir(ready), profile, issuer, callback, secrets)
 
 	state, err := json.Marshal(map[string]any{"issuer": issuer, "tenant_issuer": issuer + tenantPath})
 	require.NoError(t, err)
@@ -124,6 +130,38 @@ func TestConformanceOPHelperProcess(t *testing.T) {
 	require.NoError(t, srv.Shutdown(shutdown))
 }
 
+// conformanceProfile returns the oauth2.Profile whose String is name;
+// an empty name is oauth2.Profile20.
+func conformanceProfile(name string) (oauth2.Profile, error) {
+	if name == "" {
+		return oauth2.Profile20, nil
+	}
+
+	for _, p := range []oauth2.Profile{oauth2.Profile20, oauth2.Profile20BCP, oauth2.Profile21Draft} {
+		if p.String() == name {
+			return p, nil
+		}
+	}
+
+	return 0, fmt.Errorf("%s: unknown profile %q", envOPProfile, name)
+}
+
+func TestConformanceProfile(t *testing.T) {
+	t.Parallel()
+
+	for name, want := range map[string]oauth2.Profile{
+		"": oauth2.Profile20, "oauth2.0": oauth2.Profile20, "oauth2.0-bcp": oauth2.Profile20BCP,
+		"oauth2.1-draft": oauth2.Profile21Draft,
+	} {
+		got, err := conformanceProfile(name)
+		require.NoError(t, err, name)
+		require.Equal(t, want, got, name)
+	}
+
+	_, err := conformanceProfile("bcp")
+	require.ErrorContains(t, err, `unknown profile "bcp"`)
+}
+
 // randomSecret returns a fresh client secret.
 func randomSecret(t *testing.T) string {
 	t.Helper()
@@ -133,7 +171,7 @@ func randomSecret(t *testing.T) string {
 
 // writePlanConfigs renders the configurations of the OP plans — the root
 // issuer and the path issuer — from testdata/op-config.json.tmpl.
-func writePlanConfigs(t *testing.T, dir, issuer, callback string, secrets map[string]string) {
+func writePlanConfigs(t *testing.T, dir string, profile oauth2.Profile, issuer, callback string, secrets map[string]string) {
 	t.Helper()
 
 	tmpl, err := template.ParseFiles(filepath.Join("testdata", "op-config.json.tmpl"))
@@ -143,7 +181,7 @@ func writePlanConfigs(t *testing.T, dir, issuer, callback string, secrets map[st
 		var out bytes.Buffer
 
 		require.NoError(t, tmpl.Execute(&out, map[string]string{
-			"Issuer": iss, "Origin": issuer, "Callback": callback,
+			"Issuer": iss, "Origin": issuer, "Callback": callback, "Profile": profile.String(),
 			"Secret1": secrets["conformance-1"], "Secret2": secrets["conformance-2"],
 		}))
 		require.True(t, json.Valid(out.Bytes()), "%s renders valid JSON", name)
@@ -153,7 +191,7 @@ func writePlanConfigs(t *testing.T, dir, issuer, callback string, secrets map[st
 
 // newConformanceProvider builds the provider: the root issuer and a path
 // issuer, each signing with RS256, PS256 and ES256 keys generated now.
-func newConformanceProvider(t *testing.T, issuer, callback string, secrets map[string]string) http.Handler {
+func newConformanceProvider(t *testing.T, profile oauth2.Profile, issuer, callback string, secrets map[string]string) http.Handler {
 	t.Helper()
 
 	keys := map[string]oidcprovider.KeyRing{issuer: newRing(t, "root"), issuer + tenantPath: newRing(t, "tenant")}
@@ -169,7 +207,7 @@ func newConformanceProvider(t *testing.T, issuer, callback string, secrets map[s
 	}
 
 	provider, err := oidcprovider.New(oauth2.ServerConfig{
-		Profile:        oauth2.Profile20,
+		Profile:        profile,
 		Storage:        store,
 		ClientStore:    conformanceClients(callback, secrets),
 		IssuerResolver: twoIssuers{root: issuer},
