@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -748,6 +749,13 @@ func TestCorpus(t *testing.T) {
 	t.Parallel()
 
 	m := loadCorpus(t)
+
+	if stale := corpusStackDrift(m.GeneratedWith, generatedWith(t)); len(stale) > 0 {
+		t.Fatalf("the corpus was generated with another XML-DSig stack (%s): review the change of "+
+			"behaviour, then regenerate it in a commit of its own: "+
+			"go test -run '^TestCorpusGenerate$' -count=1 . -args -corpus.update", strings.Join(stale, ", "))
+	}
+
 	certs := corpusCertificates(t, m)
 
 	for _, f := range m.Fixtures {
@@ -763,6 +771,46 @@ func TestCorpus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// corpusStack lists the libraries whose behaviour the corpus pins: the
+// verifier stack. The Go toolchain is recorded too but left out: it changes
+// the generated keys, not what a response yields.
+var corpusStack = []string{"etree", "gosaml2", "goxmldsig"}
+
+// corpusStackDrift returns, for each library of corpusStack whose version
+// differs between the manifest (recorded) and the build (current), a
+// "name recorded -> current" line; nil when they all match.
+func corpusStackDrift(recorded, current map[string]string) []string {
+	var drift []string
+
+	for _, name := range corpusStack {
+		if recorded[name] != current[name] {
+			drift = append(drift, fmt.Sprintf("%s %q -> %q", name, recorded[name], current[name]))
+		}
+	}
+
+	return drift
+}
+
+func TestCorpusStackDrift(t *testing.T) {
+	t.Parallel()
+
+	same := map[string]string{"etree": "v1.8.1", "gosaml2": "v0.12.0", "goxmldsig": "v1.6.1", "go": "go1.26.5"}
+
+	require.Empty(t, corpusStackDrift(same, same))
+
+	otherGo := maps.Clone(same)
+	otherGo["go"] = "go1.27.4"
+	require.Empty(t, corpusStackDrift(same, otherGo), "the toolchain changes keys, not outcomes")
+
+	bumped := maps.Clone(same)
+	bumped["goxmldsig"] = "v1.7.0"
+	require.Equal(t, []string{`goxmldsig "v1.6.1" -> "v1.7.0"`}, corpusStackDrift(same, bumped))
+
+	missing := maps.Clone(same)
+	delete(missing, "etree")
+	require.Equal(t, []string{`etree "" -> "v1.8.1"`}, corpusStackDrift(missing, same), "an unrecorded library is a drift")
 }
 
 // TestCorpusIntegrity checks the manifest against the directory: no file
