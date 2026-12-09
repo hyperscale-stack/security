@@ -372,6 +372,7 @@ func TestAuthorizeBoundsTheNonce(t *testing.T) {
 		{"non-ASCII", "nonce-é-🔑", true},
 		{"513 bytes", strings.Repeat("n", oauth2.MaxNonceLength+1), false},
 		{"NUL", "a\x00b", false},
+		{"leading NUL", "\x00nonce", false},
 		{"invalid UTF-8", "a\xffb", false},
 	}
 

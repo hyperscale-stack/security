@@ -48,7 +48,14 @@ func TestDefaultClientRedactsTheSecret(t *testing.T) {
 			assert.NotContains(t, out, secret, "%T logged with %s", v, name)
 			assert.Contains(t, out, "client-1", "%T logged with %s names the client", v, name)
 		}
+
+		assert.Contains(t, js.String(), `"has_secret":true`, "%T logged says it has a secret", v)
 	}
+
+	var public strings.Builder
+
+	slog.New(slog.NewJSONHandler(&public, nil)).Info("client", "client", oauth2.DefaultClient{IDValue: "public"})
+	assert.Contains(t, public.String(), `"has_secret":false`, "a client without secret is logged as one")
 
 	assert.Contains(t, fmt.Sprintf("%p", client), "0x", "a pointer prints as an address")
 	assert.Contains(t, fmt.Sprint(oauth2.DefaultClient{IDValue: "public"}), `Secret: ""`, "no secret to redact")

@@ -304,6 +304,7 @@ func TestExtensionGrantDataIsBounded(t *testing.T) {
 		{"one byte too long", longest + "x", false},
 		{"invalid UTF-8", "ctx\xff", false},
 		{"NUL", "ctx\x00", false},
+		{"leading NUL", "\x00ctx", false},
 	}
 
 	for _, tc := range cases {

@@ -118,7 +118,8 @@ func failuresEnv(t *testing.T) *boundsEnv {
 // requireConstantInvalidClient asserts the one answer every failed client
 // authentication gets — 401 invalid_client, "client authentication
 // failed", the Basic challenge — and that the hook got the refusal it
-// replaced: its detailed description, and cause.
+// replaced: its detailed description, and cause (ErrClientNotAtIssuer only
+// when that is the cause).
 func requireConstantInvalidClient(t *testing.T, env *boundsEnv, rec *httptest.ResponseRecorder, detail string, cause error) {
 	t.Helper()
 
@@ -141,6 +142,8 @@ func requireConstantInvalidClient(t *testing.T, env *boundsEnv, rec *httptest.Re
 
 	if cause != nil {
 		assert.ErrorIs(t, reported[0], cause)
+	} else {
+		assert.NotErrorIs(t, reported[0], oauth2.ErrClientNotAtIssuer, "only a client of another issuer is reported as one")
 	}
 }
 

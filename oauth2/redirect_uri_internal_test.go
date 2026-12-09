@@ -136,3 +136,24 @@ func FuzzAuthorizeRedirectTarget(f *testing.F) {
 		}
 	})
 }
+
+// TestURICharacterClasses checks isURIChar and isHexDigit on every byte
+// against the character sets of RFC 3986 §2.1–§2.3, spelled out.
+func TestURICharacterClasses(t *testing.T) {
+	t.Parallel()
+
+	const (
+		alpha      = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+		digit      = "0123456789"
+		unreserved = alpha + digit + "-._~"
+		genDelims  = ":/?#[]@"
+		subDelims  = "!$&'()*+,;="
+		hexDigits  = digit + "ABCDEFabcdef"
+	)
+
+	for b := range 256 {
+		c := byte(b)
+		assert.Equal(t, strings.IndexByte(unreserved+genDelims+subDelims, c) >= 0, isURIChar(c), "isURIChar(%q)", c)
+		assert.Equal(t, strings.IndexByte(hexDigits, c) >= 0, isHexDigit(c), "isHexDigit(%q)", c)
+	}
+}
