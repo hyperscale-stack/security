@@ -40,6 +40,8 @@ updates:
         dependency-type: "all"
       - dependency-name: "github.com/google/osv-scanner/v2"
         dependency-type: "all"
+      - dependency-name: "github.com/go-gremlins/gremlins"
+        dependency-type: "all"
     assignees:
       - euskadi31
 
