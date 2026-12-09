@@ -10,7 +10,7 @@ MODULES := $(shell find . -name go.mod -not -path '*/vendor/*' -not -path '*/nod
 # Development tools: one module per tool under tools/<name>, outside the
 # workspace so that their dependencies never reach a library go.mod, each
 # pinned and checksum-verified by its own go.mod and go.sum.
-TOOLS := golangci-lint govulncheck goveralls mockery osv-scanner
+TOOLS := golangci-lint govulncheck goveralls gremlins mockery osv-scanner
 
 .PHONY: all
 all: test
@@ -150,6 +150,20 @@ check-modules: $(BIN_DIR)/mockery
 .PHONY: release-check
 release-check: generate
 	@./scripts/release-check.sh "$(TAG)"
+
+# Fuzzes every Fuzz* target beyond its seeds (scripts/fuzz.sh: FUZZTIME per
+# target, default 1m; FUZZ_FILTER selects targets). `make test` runs the
+# seeds only; the "Fuzz" workflow runs this every week.
+.PHONY: fuzz
+fuzz: generate
+	@./scripts/fuzz.sh
+
+# Mutation testing (gremlins, tools/gremlins) of the packages whose checks
+# the security claims rest on: opt-in and slow (scripts/mutation.sh,
+# MUTATION_TARGETS). Results land in build/mutation.
+.PHONY: mutation
+mutation: generate $(BIN_DIR)/gremlins
+	@GREMLINS=$(BIN_DIR)/gremlins ./scripts/mutation.sh
 
 # Opt-in browser suites (Tales and Chrome, prerequisites in docs/saml-sp.md
 # and e2e/oidc/run.sh): never part of `make test` nor of CI.
