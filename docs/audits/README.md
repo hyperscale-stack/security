@@ -18,7 +18,7 @@ is said), **open** (scheduled), **not a library change** (with the reason).
 
 | ID     | Severity | Subject                                                        | Status |
 | ------ | -------- | -------------------------------------------------------------- | ------ |
-| SRV-01 | Medium   | OIDF suite and e2e evidence older than the fixes, not in CI    | Partly closed: rerun at HEAD under `Profile20` and `Profile20BCP`, results in [oidc-conformance.md](../oidc-conformance.md#results); the mutation claim is now tooled (`make mutation`). Open: running them in CI |
+| SRV-01 | Medium   | OIDF suite and e2e evidence older than the fixes, not in CI    | Closed: rerun at HEAD under `Profile20` and `Profile20BCP`, results in [oidc-conformance.md](../oidc-conformance.md#results); the `Conformance` workflow runs the OP and RP plans and `make e2e-oidc` every week and on every release tag; the mutation claim is now tooled (`make mutation`) |
 | SRV-02 | Medium   | No revocation by session or subject; one `Extension`; lifetime capping not contractual | Open |
 | SRV-03 | Medium   | ID Token signing keys cannot stay in a KMS or HSM               | Open |
 | SRV-04 | Low      | `/introspect` open by default to every confidential client      | Open |
@@ -28,7 +28,7 @@ is said), **open** (scheduled), **not a library change** (with the reason).
 | SRV-08 | Low      | No rate limiting, no success events on the OAuth 2.0 endpoints  | Open |
 | SRV-09 | Info     | Strict rotation without grace period                            | Open: documented behaviour (RFC 9700 §4.14.2) |
 | SRV-10 | Info     | `TrustedRedirect` nil by default                                | Open: documented in LIMITATIONS.md |
-| SRV-11 | Info     | Fuzzing limited to the seeds; coverage without floor            | Partly closed: `make fuzz` fuzzes every target beyond its seeds (each ran 15 minutes on 2026-12-09, no failure). Open: a scheduled run, a coverage floor, new targets (`/authorize`, `/token`, `clientauth`, scopes) |
+| SRV-11 | Info     | Fuzzing limited to the seeds; coverage without floor            | Partly closed: the `Fuzz` workflow fuzzes every target every week and keeps the corpus; CI fails below the coverage floor (`scripts/coverage-floor.txt`) or below 80% in a package. New targets (`/authorize`, `/token`, `clientauth`, scopes) are open |
 | SRV-12 | Info     | Mixed clocks in the SQL and Redis stores                        | Open |
 | FED-01 | High     | Platform integration finding                                    | Not a library change: about the consuming platform |
 | FED-02 | Medium   | No identity validation hook before an identity is declared verified | Open |
@@ -40,6 +40,6 @@ is said), **open** (scheduled), **not a library change** (with the reason).
 | FED-08 | Low      | `outbound`: ports not restricted                                | Open |
 | FED-09 | Low      | SAML `ResponseOrigins` off by default                           | Open |
 | FED-10 | Low      | Unbounded SAML memory store                                     | Open |
-| FED-11 | Info     | Little fuzzing, not run in CI                                   | Partly closed: as SRV-11; a scheduled run and targets for the OIDC callback, `decodeStrict`, the JOSE header and `CompleteLogin` end to end are open |
+| FED-11 | Info     | Little fuzzing, not run in CI                                   | Partly closed: as SRV-11; targets for the OIDC callback, `decodeStrict`, the JOSE header and `CompleteLogin` end to end are open |
 | FED-12 | Info     | Process maturity and dependencies                               | Partly closed: the behaviours of gosaml2 and goxmldsig the wrapping defence relies on are described in [saml-sp.md §3.7](../saml-sp.md#37-what-the-verifier-libraries-are-relied-on-for), and `TestCorpus` fails when their versions differ from those the corpus was generated with. Open: an external review, a tagged release |
 | FED-13 | Info     | No diagnostic API for a connection test                         | Open |

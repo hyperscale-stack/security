@@ -25,6 +25,14 @@ legacy packages (`authentication/`, `authorization/`, the in-tree
   SAML corpus was generated with, and
   [docs/saml-sp.md](docs/saml-sp.md#37-what-the-verifier-libraries-are-relied-on-for)
   lists the behaviours of those libraries the wrapping defence relies on.
+- **The evidence in CI**: the `Conformance` workflow runs the OpenID
+  Foundation suite (OP plans under `Profile20` and `Profile20BCP`, RP
+  plans) and `make e2e-oidc` every week and on every release tag; the
+  `Fuzz` workflow fuzzes every target every week, keeps each corpus and
+  opens an issue on a failing input; `make coverage-check` fails the build
+  below the coverage floor (`scripts/coverage-floor.txt`, 98.5%, which
+  only goes up) or below 80% in a package; a release is published only
+  after the store suites ran on real servers.
 - `jwt`: `WithActiveTokenCheck(ActiveTokenCheck)` makes `BearerVerifier`
   ask, after every other check, whether a verified access token is still
   active — a lookup by `oauth2.HashToken(nil, token)` in a store shared with
