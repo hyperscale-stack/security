@@ -44,7 +44,7 @@ limits failed authentication attempts.
 
 ## Install
 
-Every module requires **Go 1.27.3** or later (`go` line of each `go.mod`);
+Every module requires **Go 1.27.4** or later (`go` line of each `go.mod`);
 with the default `GOTOOLCHAIN=auto` an older go command downloads it.
 
 ```sh

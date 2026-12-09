@@ -96,6 +96,13 @@ linters:
       locale: US
     revive:
       severity: warning
+    wrapcheck:
+      # Constructors that already wrap or derive a protocol error: wrapcheck
+      # checks concrete error types since v2.13.
+      extra-ignore-sigs:
+        - (*github.com/hyperscale-stack/security/oauth2.Error).WithCause(
+        - (*github.com/hyperscale-stack/security/oauth2.Error).WithDescription(
+        - connectrpc.com/connect.NewError(
 output:
   formats:
     text:

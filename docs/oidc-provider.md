@@ -31,8 +31,8 @@ Foundation conformance suite's OP plans run locally against the provider
 (`make conformance`) — not a certification either: configuration, results
 and gaps are in [oidc-conformance.md](oidc-conformance.md), with the
 cross-cutting matrix. Interoperability is checked in CI against an
-independent relying party — `github.com/coreos/go-oidc/v3` v3.21.0 and
-`golang.org/x/oauth2` v0.37.0, in the test-only module
+independent relying party — `github.com/coreos/go-oidc/v3` v3.22.0 and
+`golang.org/x/oauth2` v0.38.0, in the test-only module
 `internal/interop/oidcop` (never a dependency of a production module) — and
 against this repository's relying party, attacks included
 (`internal/interop/oidcstack`).
