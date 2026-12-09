@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -470,6 +471,38 @@ func TestAuthorizeImplicitHappyPath(t *testing.T) {
 	assert.NotEmpty(t, frag.Get("expires_in"))
 	assert.Equal(t, "read", frag.Get("scope"))
 	assert.Equal(t, "impl-state", frag.Get("state"))
+}
+
+// TestAuthorizeImplicitTTL: an unset or non-positive ImplicitTTL is the
+// default hour; a positive one is the implicit token's lifetime.
+func TestAuthorizeImplicitTTL(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		ttl  time.Duration
+		want int
+	}{
+		"unset":    {0, 3600},
+		"negative": {-time.Minute, 3600},
+		"set":      {5 * time.Minute, 300},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := newAuthorizeServer(t, oauth2.Profile20)
+			cfg := oauth2.AuthorizeConfig{AllowImplicit: true, ImplicitTokens: implicitTokens(), ImplicitTTL: tc.ttl}
+
+			rec := runAuthorizeCfg(srv, cfg, implicitQuery(), approve)
+			require.Equal(t, http.StatusFound, rec.Code)
+
+			frag, err := url.ParseQuery(mustLocation(t, rec).Fragment)
+			require.NoError(t, err)
+
+			got, err := strconv.Atoi(frag.Get("expires_in"))
+			require.NoError(t, err)
+			assert.InDelta(t, tc.want, got, 1, "expires_in")
+		})
+	}
 }
 
 func TestAuthorizeImplicitRefusedWhenNotEnabled(t *testing.T) {
