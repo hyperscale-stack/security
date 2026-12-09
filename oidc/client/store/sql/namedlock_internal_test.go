@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -90,12 +91,25 @@ func lockCalls(lock string) []string {
 	return calls
 }
 
+// forgetLockCalls drops the recorded calls naming lock, so that a test
+// sees only its own calls when it runs several times (-count).
+func forgetLockCalls(lock string) {
+	fakeLocks.Lock()
+	defer fakeLocks.Unlock()
+
+	fakeLocks.calls = slices.DeleteFunc(fakeLocks.calls, func(c string) bool {
+		return strings.HasPrefix(c, "GET_LOCK("+lock+", ") || c == "RELEASE_LOCK("+lock+")"
+	})
+}
+
 // namedLockStore returns a store over a new SQLite database file whose
 // dialect — a mock — names lock as its named migration lock, so that
 // Migrate takes the MySQL path: lock, tables, check, release, on one
 // connection. check is what the deployment check returns.
 func namedLockStore(t *testing.T, lock string, check error) (*Store, *sql.DB) {
 	t.Helper()
+
+	forgetLockCalls(lock)
 
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "named.db"))
 	require.NoError(t, err)
