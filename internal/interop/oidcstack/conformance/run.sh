@@ -9,13 +9,18 @@
 #
 #   - OP plans (scripts/run-test-plan.py of the suite) against oidc/provider,
 #     served by TestConformanceOPHelperProcess at
-#     https://host.docker.internal:$OIDC_CONFORMANCE_OP_PORT under
-#     oauth2.Profile20 with a headless Interaction;
+#     https://host.docker.internal:$OIDC_CONFORMANCE_OP_PORT with a headless
+#     Interaction, once per oauth2.Profile of OIDC_CONFORMANCE_OP_PROFILES
+#     (default: oauth2.0 and oauth2.0-bcp), each against its own expected
+#     results (testdata/op-expected-{failures,skips}-<profile>.json) and,
+#     when testdata/op-modules-<profile>.txt exists, on the Basic plan's
+#     modules it lists;
 #   - RP plans against oidc/client, driven by TestConformanceRPPlans through
 #     the suite's REST API.
 #
-# Prerequisites: Docker (compose v2.24 or later), Go, Python 3, openssl,
-# curl, and a checkout of the suite at commit 11999aad with its prebuilt
+# Prerequisites: Docker (compose v2.24 or later), Go, Python 3.10 or later
+# (python3, or the interpreter PYTHON names), openssl, curl, and a checkout
+# of the suite at commit 11999aad (tag release-v5.3.2) with its prebuilt
 # images pulled:
 #
 #   git clone https://gitlab.com/openid/conformance-suite.git
@@ -24,7 +29,8 @@
 #   OIDF_SUITE_DIR=$PWD/conformance-suite make conformance
 #
 # Ports 8443 and 8444 (the suite) and $OIDC_CONFORMANCE_OP_PORT (9443) must
-# be free. OIDC_CONFORMANCE_PLANS selects "op", "rp" or both (default).
+# be free. OIDC_CONFORMANCE_PLANS selects "op", "rp" or both (default);
+# OIDC_CONFORMANCE_OP_PROFILES the profiles of the OP plans.
 # Everything the run produces lands in build/conformance: TLS material,
 # plan configurations, exports, results and summary.md. Expect 30 to 60
 # minutes.
@@ -37,17 +43,26 @@ out=$root/build/conformance
 suite_commit=11999aad
 op_port=${OIDC_CONFORMANCE_OP_PORT:-9443}
 plans=${OIDC_CONFORMANCE_PLANS:-op rp}
+op_profiles=${OIDC_CONFORMANCE_OP_PROFILES:-oauth2.0 oauth2.0-bcp}
 suite_url=https://localhost.emobix.co.uk:8443/
+python=${PYTHON:-python3}
 project=oidc-conformance
 
 : "${OIDF_SUITE_DIR:?set OIDF_SUITE_DIR to a checkout of the conformance suite (see $0)}"
 
-for tool in docker go python3 openssl curl git; do
+for tool in docker go "$python" openssl curl git; do
 	command -v "$tool" >/dev/null 2>&1 || {
 		echo "conformance: $tool is required (see the header of $0)" >&2
 		exit 1
 	}
 done
+
+# The requirements pinned in testdata/requirements.txt (anyio 4.15) need
+# Python 3.10: fail here rather than after the suite has started.
+"$python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' || {
+	echo "conformance: $python is $("$python" --version 2>&1); Python 3.10 or later is required (set PYTHON)" >&2
+	exit 1
+}
 
 head=$(git -C "$OIDF_SUITE_DIR" rev-parse --short=8 HEAD)
 case $head in
@@ -65,7 +80,7 @@ else
 fi
 
 rm -rf "$out"
-mkdir -p "$out/tls" "$out/op" "$out/rp"
+mkdir -p "$out/tls" "$out/rp"
 
 # TLS: a CA of the run, the suite's nginx certificate, the provider's.
 tls=$out/tls
@@ -90,13 +105,17 @@ compose() {
 
 op_pid=
 
-# shellcheck disable=SC2329 # invoked by the trap
-cleanup() {
+stop_op() {
 	if [ -n "$op_pid" ]; then
 		kill "$op_pid" 2>/dev/null || true
 		wait "$op_pid" 2>/dev/null || true
+		op_pid=
 	fi
+}
 
+# shellcheck disable=SC2329 # invoked by the trap
+cleanup() {
+	stop_op
 	compose down --volumes >/dev/null 2>&1 || true
 }
 
@@ -123,44 +142,67 @@ status=0
 
 case " $plans " in
 *" op "*)
-	OIDC_CONFORMANCE_OP_READY=$out/op/ready.json \
-		OIDC_CONFORMANCE_OP_ADDR=$op_host:$op_port \
-		OIDC_CONFORMANCE_OP_ISSUER=https://host.docker.internal:$op_port \
-		OIDC_CONFORMANCE_OP_CERT=$tls/op.crt OIDC_CONFORMANCE_OP_KEY=$tls/op.key \
-		OIDC_CONFORMANCE_OP_CALLBACK=${suite_url}test/a/hyperscale-op/callback \
-		sh -c 'cd "$1" && exec "$2" -test.run "^TestConformanceOPHelperProcess\$" -test.timeout 0 -test.v' \
-		op-helper "$package" "$out/conformance.test" >"$out/op/helper.log" 2>&1 &
-	op_pid=$!
-
-	i=0
-	until [ -s "$out/op/ready.json" ]; do
-		i=$((i + 1))
-		if [ "$i" -gt 100 ]; then
-			echo "conformance: the provider did not start ($out/op/helper.log)" >&2
-			exit 1
-		fi
-		sleep 0.3
-	done
-
-	python3 -m venv "$out/venv"
+	"$python" -m venv "$out/venv"
 	"$out/venv/bin/pip" install --quiet --require-hashes --only-binary=:all: \
 		-r "$package/testdata/requirements.txt"
 	"$out/venv/bin/pip" freeze >"$out/venv-freeze.txt"
 
-	(
-		cd "$out/op"
-		PYTHONDONTWRITEBYTECODE=1 CONFORMANCE_DEV_MODE=1 \
-			CONFORMANCE_SERVER=$suite_url CONFORMANCE_SERVER_MTLS=https://localhost.emobix.co.uk:8444/ \
-			"$out/venv/bin/python" -B "$OIDF_SUITE_DIR/scripts/run-test-plan.py" \
-			--export-dir "$out/op" --verbose \
-			--expected-failures-file "$package/testdata/op-expected-failures.json" \
-			--expected-skips-file "$package/testdata/op-expected-skips.json" \
-			"oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]" "$out/op/op-config.json" \
-			"oidcc-config-certification-test-plan" "$out/op/op-config.json" \
-			"oidcc-config-certification-test-plan" "$out/op/op-config-tenant.json"
-	) >"$out/op/run-test-plan.log" 2>&1 || status=1
+	for profile in $op_profiles; do
+		dir=$out/op/$profile
+		mkdir -p "$dir"
 
-	tail -n 60 "$out/op/run-test-plan.log"
+		for kind in failures skips; do
+			[ -f "$package/testdata/op-expected-$kind-$profile.json" ] || {
+				echo "conformance: no testdata/op-expected-$kind-$profile.json for profile $profile" >&2
+				exit 1
+			}
+		done
+
+		OIDC_CONFORMANCE_OP_READY=$dir/ready.json \
+			OIDC_CONFORMANCE_OP_PROFILE=$profile \
+			OIDC_CONFORMANCE_OP_ADDR=$op_host:$op_port \
+			OIDC_CONFORMANCE_OP_ISSUER=https://host.docker.internal:$op_port \
+			OIDC_CONFORMANCE_OP_CERT=$tls/op.crt OIDC_CONFORMANCE_OP_KEY=$tls/op.key \
+			OIDC_CONFORMANCE_OP_CALLBACK=${suite_url}test/a/hyperscale-op/callback \
+			sh -c 'cd "$1" && exec "$2" -test.run "^TestConformanceOPHelperProcess\$" -test.timeout 0 -test.v' \
+			op-helper "$package" "$out/conformance.test" >"$dir/helper.log" 2>&1 &
+		op_pid=$!
+
+		i=0
+		until [ -s "$dir/ready.json" ]; do
+			i=$((i + 1))
+			if [ "$i" -gt 100 ]; then
+				echo "conformance: the provider did not start ($dir/helper.log)" >&2
+				exit 1
+			fi
+			sleep 0.3
+		done
+
+		# testdata/op-modules-<profile>.txt, when present, restricts the
+		# Basic plan to the modules it lists (run-test-plan.py's
+		# plan:module,module syntax).
+		modules=
+		if [ -f "$package/testdata/op-modules-$profile.txt" ]; then
+			modules=:$(grep -v -e '^#' -e '^$' "$package/testdata/op-modules-$profile.txt" | paste -s -d, -)
+		fi
+
+		echo "conformance: OP plans under $profile"
+		(
+			cd "$dir"
+			PYTHONDONTWRITEBYTECODE=1 CONFORMANCE_DEV_MODE=1 \
+				CONFORMANCE_SERVER=$suite_url CONFORMANCE_SERVER_MTLS=https://localhost.emobix.co.uk:8444/ \
+				"$out/venv/bin/python" -B "$OIDF_SUITE_DIR/scripts/run-test-plan.py" \
+				--export-dir "$dir" --verbose \
+				--expected-failures-file "$package/testdata/op-expected-failures-$profile.json" \
+				--expected-skips-file "$package/testdata/op-expected-skips-$profile.json" \
+				"oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]$modules" "$dir/op-config.json" \
+				"oidcc-config-certification-test-plan" "$dir/op-config.json" \
+				"oidcc-config-certification-test-plan" "$dir/op-config-tenant.json"
+		) >"$dir/run-test-plan.log" 2>&1 || status=1
+
+		tail -n 60 "$dir/run-test-plan.log"
+		stop_op
+	done
 	;;
 esac
 
@@ -184,9 +226,9 @@ esac
 	echo "- suite server: $(cat "$out/suite-server.json")"
 	echo "- images (pinned by compose.override.yml):"
 	grep 'image:' "$package/compose.override.yml" | sed 's/^ *image: */  - /'
-	echo "- python: $(python3 --version 2>&1), venv: $(tr '\n' ' ' <"$out/venv-freeze.txt" 2>/dev/null)"
+	echo "- python: $("$python" --version 2>&1), venv: $(tr '\n' ' ' <"$out/venv-freeze.txt" 2>/dev/null)"
 	echo "- go: $(go version), docker: $(docker version --format '{{.Server.Version}}'), os: $(uname -srm)"
-	echo "- plans: $plans; exit status: $status"
+	echo "- plans: $plans; OP profiles: $op_profiles; exit status: $status"
 } >"$out/summary.md"
 
 echo "conformance: done (status $status) — $out/summary.md"
