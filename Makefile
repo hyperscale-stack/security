@@ -160,7 +160,7 @@ fuzz: generate
 
 # Mutation testing (gremlins, tools/gremlins) of the packages whose checks
 # the security claims rest on: opt-in and slow (scripts/mutation.sh,
-# MUTATION_TARGETS). Results land in build/mutation.
+# MUTATION_MODULES). Results land in build/mutation.
 .PHONY: mutation
 mutation: generate $(BIN_DIR)/gremlins
 	@GREMLINS=$(BIN_DIR)/gremlins ./scripts/mutation.sh
