@@ -95,9 +95,19 @@ jobs:
           DIR: ${{ steps.tag.outputs.dir }}
         run: make osv OSV_MODULES="$DIR"
 
+  # The Go workflow on the tagged commit, notably its store suites on real
+  # PostgreSQL, MySQL, MariaDB and Redis servers, which verify does not run:
+  # a release never ships a store untested on the servers it supports.
+  ci:
+    name: CI
+    permissions:
+      contents: read
+    # The "./" form: actionlint 1.7 refuses GitHub's newer "$/" spelling.
+    uses: ./.github/workflows/go.yml # zizmor: ignore[self-repository]
+
   publish:
     name: Publish ${{ github.ref_name }}
-    needs: verify
+    needs: [verify, ci]
     runs-on: ubuntu-latest
     # Required reviewers can be set on this environment to approve each
     # publication before the write token below is minted.

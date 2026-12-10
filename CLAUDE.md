@@ -71,9 +71,10 @@ make release-check TAG=oauth2/v1.0.0 # pre-push check of a release tag (docs/rel
 make sync       # go work sync
 make bench      # benchmarks across all modules
 make coverage   # go tool cover -func on the aggregated profile
+make coverage-check # CI gate: total >= scripts/coverage-floor.txt (only goes up), every package >= 80%
 make fuzz       # every Fuzz* target beyond its seeds (FUZZTIME, FUZZ_FILTER; scripts/fuzz.sh)
 make mutation   # opt-in: gremlins (tools/gremlins) on the oauth2 and jwt modules -> build/mutation
-make e2e        # opt-in browser suites (Tales + Chrome: e2e/saml, e2e/oidc), never in CI
+make e2e        # browser suites (Tales + Chrome: e2e/saml, e2e/oidc); CI runs e2e/oidc weekly only (conformance.yml)
 make e2e-oidc   # only the OIDC one (make e2e-saml: only the SAML one)
 make conformance # the OpenID Foundation suite against oidc/provider (Profile20 and Profile20BCP) and oidc/client (Docker, Python >= 3.10, OIDF_SUITE_DIR)
 ```
@@ -106,11 +107,23 @@ persisted; keep it `actionlint`- and `zizmor`-clean):
   added to `scripts/test-backends.sh` and to the job, and a package outside
   the suites the script lists gets a `suite` line there (otherwise it never
   runs in CI and the job stays green);
+- `go.yml` also fails below the coverage floor (`make coverage-check`);
+  its pull-request runs refuse a lower floor than the base branch's;
 - `govulncheck.yml` runs `make vuln` (every module, tests included) on every
   change and weekly;
+- `conformance.yml` (weekly, on every release tag, on demand) runs `make
+  conformance` (OP plans under `Profile20` and `Profile20BCP`, RP plans)
+  and `make e2e-oidc` in headless Chrome, and uploads their results; a
+  module that departs from the expectations pinned in
+  `internal/interop/oidcstack/conformance/testdata` fails it;
+- `fuzz.yml` (weekly, on demand) fuzzes every target in its own job,
+  keeps each corpus in the Actions cache, and opens or comments an issue
+  (the only job with `issues: write`) when an input fails;
 - `release.yml`, on a `v*` or `**/v*` tag: a read-only `verify` job
   (`scripts/release-check.sh`, `check-modules`, build, test, lint, and
-  govulncheck on the released module), then a `publish` job (`contents:
+  govulncheck on the released module) and the whole `go.yml` (called
+  through `workflow_call`: the real-backend store suites), then a
+  `publish` job (`contents:
   write`, environment `release`, `gh release create`, no checkout). See
   `docs/releasing.md`.
 
@@ -403,12 +416,15 @@ cookie included). `UserInfo` fetches claims whose `sub` must match.
   through `make test-backends`. `TestDocumentedTestsExist`
   fails when `docs/oidc-{conformance,client,provider}.md` cite a test that
   does not exist, or when a page claims a certification.
-- Opt-in, never in CI: `make e2e-oidc` (`e2e/oidc/*.tales`, Tales
-  v0.1.0-rc.23 + Chrome, against `examples/oidc-provider` and
-  `examples/oidc-client`), `make e2e-oidc-live` (`LIVE_OIDC_*`), and
-  `make conformance` (the OpenID Foundation suite, `OIDF_SUITE_DIR`;
+- Not on every change, but weekly and on every release tag (the
+  `Conformance` workflow), and locally: `make e2e-oidc`
+  (`e2e/oidc/*.tales`, Tales v0.1.0-rc.23 + Chrome, against
+  `examples/oidc-provider` and `examples/oidc-client`) and `make
+  conformance` (the OpenID Foundation suite, `OIDF_SUITE_DIR`;
   `internal/interop/oidcstack/conformance`: the expectations in its
-  `testdata` must be updated with a rationale when a result changes).
+  `testdata`, per OP profile, must be updated with a rationale when a
+  result changes). Opt-in, never in CI: `make e2e-oidc-live`
+  (`LIVE_OIDC_*`).
   `docs/oidc-conformance.md` records their results and the release
   checklist.
 

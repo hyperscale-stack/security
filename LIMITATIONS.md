@@ -247,8 +247,9 @@ matrix. Not supported, and never advertised:
   relying parties require the issuer to be the URL they fetched the
   document from (Discovery §4.3).
 - **No certification** — the OpenID Foundation conformance suite's OP
-  plans run locally (`make conformance`, results in
-  [docs/oidc-conformance.md](docs/oidc-conformance.md)); a local run is no
+  plans run every week and on every release tag (`make conformance` in
+  the `Conformance` workflow, results in
+  [docs/oidc-conformance.md](docs/oidc-conformance.md)); such a run is no
   certification. Its Basic plan runs whole under `oauth2.Profile20` only:
   it sends PKCE in a single module, and the default profile refuses
   requests without it, so under `Profile20BCP` it runs the modules that
@@ -382,9 +383,10 @@ PKCE. Not supported, and refused where a provider could select them:
   the binding cookie (`internal/interop/oidcrp`, headless Chrome,
   `OIDC_BROWSER_TESTS=1`) and the live discovery check against six real
   providers (`OIDC_LIVE_DISCOVERY=1`) are opt-in and do not run in CI.
-- **Opt-in evidence** — the end-to-end suites (`make e2e-oidc`), the
-  conformance-suite runs (`make conformance`), the browser and live checks
-  need Docker, Chrome, Tales or the Internet and run locally only;
+- **Scheduled evidence** — the end-to-end suite (`make e2e-oidc`) and the
+  conformance-suite runs (`make conformance`) run in the `Conformance`
+  workflow every week and on every release tag, not on every change; the
+  chromedp browser test and the live checks run locally only;
   [docs/oidc-conformance.md](docs/oidc-conformance.md) keeps
   their latest results and the release checklist.
 - **Provider metadata in the wild** — of the six providers of the pinned

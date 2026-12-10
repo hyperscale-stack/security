@@ -91,6 +91,13 @@ requirements are the `github.com/hyperscale-stack/security…` lines of its
      tests excluded), and OSV-Scanner on the released module's `go.mod`
      (`make osv OSV_MODULES=<dir>`; every requirement, tests included). The
      full scan of every module is step 1's `govulncheck` workflow;
+   - beside it, the whole Go workflow (`go.yml`, called through
+     `workflow_call`), so the store suites run on real PostgreSQL, MySQL,
+     MariaDB and Redis servers for the tagged commit;
+   - the `Conformance` workflow also runs on the tag (OpenID Foundation
+     suite and `make e2e-oidc`): it does not gate the publication, but a
+     failure there blocks the next tag of `oidc/provider` or `oidc/client`
+     ([oidc-conformance.md](oidc-conformance.md#release-checklist));
    - only then a separate job creates the GitHub release, with
      `contents: write`, no checkout and no third-party action;
    - `-rc` versions are published as pre-releases, and a sub-module release
@@ -202,8 +209,10 @@ requirements are the `github.com/hyperscale-stack/security…` lines of its
     tool: `cd tools/<name> && GOWORK=off go get -tool <package>@<version>`.
     Then `make check-modules` and a pull request.
 - Container images: Dependabot updates neither the service images of the
-  `Store suites (real backends)` job (`.github/workflows/go.yml`) nor the
-  `compose.yaml` files under `internal/interop/`. They pin the same images
+  `Store suites (real backends)` job (`.github/workflows/go.yml`), nor the
+  `compose.yaml` files under `internal/interop/`, nor the OpenID Foundation
+  suite's images (`internal/interop/oidcstack/conformance/compose.override.yml`,
+  pinned to a release tag and its index digest). They pin the same images
   by digest: bump them together, by hand. `docker buildx imagetools inspect
   <image>:<tag>` prints a tag's current digest, the image index that covers
   every platform.

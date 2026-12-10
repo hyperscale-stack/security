@@ -3,9 +3,10 @@
 # Use of this source code is governed by a MIT
 # license that can be found in the LICENSE file.
 #
-# Runs the OpenID Foundation conformance suite locally against this
-# repository's OpenID Connect stack — opt-in, never part of `make test` or
-# CI, and not an OpenID Certification:
+# Runs the OpenID Foundation conformance suite against this repository's
+# OpenID Connect stack — never part of `make test`, run by the Conformance
+# workflow (.github/workflows/conformance.yml) every week and on every
+# release tag, and not an OpenID Certification:
 #
 #   - OP plans (scripts/run-test-plan.py of the suite) against oidc/provider,
 #     served by TestConformanceOPHelperProcess at

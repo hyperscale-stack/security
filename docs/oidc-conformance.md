@@ -20,8 +20,8 @@ and the OAuth 2.0 Security BCP (RFC 9700).
 | Our client against our provider | `internal/interop/oidcstack`                              | CI                           | complete flows over HTTP, attacks and failures across both modules                              |
 | Independent implementations | `internal/interop/oidcop`, `internal/interop/oidcrp`          | CI                           | our provider through go-oidc + x/oauth2; our client against zitadel/oidc and real metadata      |
 | Real stores                 | `internal/interop/oidcstack` (`TestRealBackend*`)             | CI (`make test-backends`)    | atomic consumption of login transactions on PostgreSQL 16, MySQL 8.0, Redis 7.4                |
-| Browser end to end          | `e2e/oidc` (Tales), `internal/interop/oidcrp` (chromedp)      | opt-in, local                | the two examples through HTTP and a real Chrome; SameSite behaviour of the binding cookie       |
-| OpenID Foundation suite     | `internal/interop/oidcstack/conformance` (`make conformance`) | opt-in, local                | the suite's OP plans under `Profile20` and `Profile20BCP` and its RP plans, every module's result pinned |
+| Browser end to end          | `e2e/oidc` (Tales), `internal/interop/oidcrp` (chromedp)      | `e2e/oidc`: CI, weekly and on tags (`Conformance` workflow); chromedp: opt-in, local | the two examples through HTTP and a real Chrome; SameSite behaviour of the binding cookie       |
+| OpenID Foundation suite     | `internal/interop/oidcstack/conformance` (`make conformance`) | CI, weekly and on tags (`Conformance` workflow); local | the suite's OP plans under `Profile20` and `Profile20BCP` and its RP plans, every module's result pinned |
 | Live                        | `OIDC_LIVE_DISCOVERY=1`, `make e2e-oidc-live`                 | opt-in, manual               | real providers' metadata; a real account's sign-in                                              |
 
 In the tables, test names refer to `oidc/provider` (column Provider) or
@@ -177,7 +177,8 @@ tests of its package and of the packages that import it). Run of
 
 ## End-to-end suites
 
-`e2e/oidc` is a Tales suite (opt-in, `make e2e-oidc`, never in CI) against
+`e2e/oidc` is a Tales suite (`make e2e-oidc`; the `Conformance` workflow
+runs it in headless Chrome every week and on every release tag) against
 the real example binaries: `examples/oidc-provider` at
 `http://localhost:8083` and `examples/oidc-client` at
 `http://127.0.0.1:9000` — two sites, so the browser applies SameSite to the
@@ -217,8 +218,10 @@ also enforced by the example application itself.
 ## OpenID Foundation conformance suite
 
 `make conformance` (`internal/interop/oidcstack/conformance/run.sh`) runs a
-local copy of the suite against both modules; it is opt-in and never part
-of CI. Prerequisites: Docker with
+copy of the suite against both modules, locally or in the `Conformance`
+workflow (`.github/workflows/conformance.yml`: every week, on every release
+tag and on demand; its results are the run's artifacts, and a module that
+departs from its pinned expectation fails it). Prerequisites: Docker with
 compose v2.24 or later, Go, Python 3.10 or later (`PYTHON`), openssl, curl
 and a checkout of the suite at commit `11999aad` (tag `release-v5.3.2`)
 with its prebuilt images (`OIDF_SUITE_DIR`, see the script's header).

@@ -1,0 +1,141 @@
+name: Fuzz
+
+# Every Fuzz* target of the workspace beyond its seeds (scripts/fuzz.sh),
+# one job per target, every week and on demand; `make test` runs the seeds
+# only. The inputs each target finds interesting are kept in the Actions
+# cache from one run to the next, so the corpus grows. A failing input
+# fails the job, is published as an artifact and opens (or comments) an
+# issue; commit it under the package's testdata/fuzz with the fix. A pull
+# request changing the fuzzing tooling runs every target for a minute,
+# without reporting an issue.
+on:
+  schedule:
+    - cron: "41 3 * * 0" # Sundays 03:41 UTC
+  pull_request:
+    branches: [master]
+    paths:
+      - .github/workflows/fuzz.yml
+      - scripts/fuzz.sh
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: Time per target (go test -fuzztime)
+        default: 10m
+        required: true
+
+# Read-only token, but for the job that reports a failure.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  targets:
+    name: List the targets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+
+      # Listing compiles the tests, which need the generated mocks.
+      - name: List the Fuzz targets
+        id: list
+        run: |
+          make generate
+          matrix=$(FUZZ_LIST=1 ./scripts/fuzz.sh | jq -R -s -c 'split("\n") | map(select(length > 0) | split(" ") | {package: .[0], target: .[1]})')
+          echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
+
+  fuzz:
+    name: ${{ matrix.target }}
+    needs: targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    env:
+      PACKAGE: ${{ matrix.package }}
+      TARGET: ${{ matrix.target }}
+      FUZZTIME: ${{ inputs.fuzztime || (github.event_name == 'pull_request' && '1m') || '10m' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+
+      - name: Locate the corpus
+        id: corpus
+        run: |
+          echo "dir=$(go env GOCACHE)/fuzz/$PACKAGE/$TARGET" >>"$GITHUB_OUTPUT"
+          echo "key=fuzz-$(printf '%s' "$PACKAGE" | tr '/.' '--')-$TARGET" >>"$GITHUB_OUTPUT"
+
+      - name: Restore the corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.corpus.outputs.dir }}
+          key: ${{ steps.corpus.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.corpus.outputs.key }}-
+
+      - name: Fuzz
+        run: |
+          make generate
+          FUZZ_FILTER=" $PACKAGE $TARGET\$" ./scripts/fuzz.sh
+
+      # Saved whatever the outcome: the inputs found before a failure count.
+      - name: Save the corpus
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.corpus.outputs.dir }}
+          key: ${{ steps.corpus.outputs.key }}-${{ github.run_id }}
+
+      - name: Upload the failing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-failure-${{ matrix.target }}
+          path: "**/testdata/fuzz/${{ matrix.target }}/"
+          retention-days: 90
+          if-no-files-found: ignore
+
+  report:
+    name: Report a failure
+    needs: fuzz
+    if: failure() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write # open or comment the fuzzing issue; no checkout
+    steps:
+      - name: Open or comment the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Fuzzing found a failing input"
+          body="The [Fuzz run]($RUN_URL) failed: its failing inputs are the run's fuzz-failure-* artifacts. Reproduce with \`go test -run '<target>/<input file>'\` after copying the input under the package's testdata/fuzz/<target>/, then commit it with the fix."
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
