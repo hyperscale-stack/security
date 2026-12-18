@@ -3,7 +3,7 @@ module github.com/hyperscale-stack/security/internal/interop/oidcrp
 go 1.27.4
 
 require (
-	github.com/chromedp/cdproto v0.161.4
+	github.com/chromedp/cdproto v0.161.6
 	github.com/chromedp/chromedp v0.24.8
 	github.com/hyperscale-stack/security v0.0.0-00010101000000-000000000000
 	github.com/hyperscale-stack/security/oidc/client v0.0.0-00010101000000-000000000000
