@@ -48,7 +48,7 @@ require (
 	github.com/hyperscale-stack/security/session v0.0.0-00010101000000-000000000000
 	github.com/russellhaering/goxmldsig v1.6.1
 	github.com/stretchr/testify v1.12.1
-	google.golang.org/grpc v1.85.1
+	google.golang.org/grpc v1.86.0
 )
 
 require (
