@@ -27,7 +27,7 @@ require (
 	github.com/hyperscale-stack/security/oidc/client/store/redis v0.0.0-00010101000000-000000000000
 	github.com/hyperscale-stack/security/oidc/client/store/sql v0.0.0-00010101000000-000000000000
 	github.com/hyperscale-stack/security/oidc/provider v0.0.0-00010101000000-000000000000
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/stretchr/testify v1.12.1
 )
